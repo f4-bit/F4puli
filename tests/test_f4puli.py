@@ -339,3 +339,53 @@ def test_flash_kv_prefill_causal_offset(dtype_mode, q_len, q_start_pos):
     out = flash_kv_attend(q, cache.k, cache.k_scale, cache.v, cache.v_scale, total_len=total_len, q_start_pos=q_start_pos, scale=scale)
     rel = float((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
     assert rel < 0.015, (dtype_mode, q_len, q_start_pos, rel)
+
+
+# --- NVRTC CUDA C++ kernels tests ---
+
+def test_cuda_fused_rot_d_512_exact():
+    _require_cuda()
+    if str(MODEL_DIR) not in sys.path:
+        sys.path.insert(0, str(MODEL_DIR))
+    from codec import rot
+    from f4puli.cuda_kernels import cuda_fused_rot_d_512, cuda_kernels_available
+
+    if not cuda_kernels_available():
+        pytest.skip("NVRTC CUDA kernels unavailable")
+    torch.manual_seed(55)
+    for seq in (1, 17):
+        x = torch.randn((1, seq, 6656), device=DEVICE, dtype=torch.bfloat16)
+        d = torch.randn((6656,), device=DEVICE, dtype=torch.float32)
+        ref = rot(x.float() * d).to(torch.bfloat16)
+        out = cuda_fused_rot_d_512(x, d)
+        assert out.shape == ref.shape
+        assert torch.allclose(out, ref, atol=1e-2, rtol=1e-2)
+        assert float((out.float() - ref.float()).abs().max()) <= 0.016
+
+
+def test_cuda_ternary_and_quad_gemv_parity():
+    _require_cuda()
+    if str(MODEL_DIR) not in sys.path:
+        sys.path.insert(0, str(MODEL_DIR))
+    from packed_ops import linear as orig_linear
+    from f4puli.cuda_kernels import cuda_kernels_available, cuda_quad_gemv, cuda_ternary_gemv
+
+    if not cuda_kernels_available():
+        pytest.skip("NVRTC CUDA kernels unavailable")
+    torch.manual_seed(66)
+    M, K = 19968, 6656
+    x = torch.randn((1, 1, K), device=DEVICE, dtype=torch.bfloat16)
+    q = torch.randint(0, 243, ((M * K + 4) // 5,), device=DEVICE, dtype=torch.uint8)
+    s = torch.randint(100, 150, (M, K // 128), device=DEVICE, dtype=torch.uint8)
+    g = torch.randint(0, 256, (M, K // 64), device=DEVICE, dtype=torch.uint8)
+    r = torch.ones((M,), device=DEVICE, dtype=torch.float32) * 0.01
+    ref_t = orig_linear(x, q, s, g, r)
+    out_t = cuda_ternary_gemv(x, q, s, g, r)
+    assert torch.allclose(out_t, ref_t, atol=2e-3, rtol=2e-3)
+
+    MH = 1000
+    qh = torch.randint(0, 256, (MH, K // 2), device=DEVICE, dtype=torch.uint8)
+    sh = (torch.rand((MH, K // 64), device=DEVICE, dtype=torch.float32) * 0.05).bfloat16()
+    ref_q = orig_linear(x, qh, sh, None, None)
+    out_q = cuda_quad_gemv(x, qh, sh)
+    assert torch.allclose(out_q, ref_q, atol=2e-2, rtol=2e-2)

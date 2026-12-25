@@ -49,12 +49,14 @@ class ChunkedHead(nn.Module):
         pin_memory: bool = True,
         rot_fn=None,
         linear_fn=None,
+        rot_d_fn=None,
     ):
         super().__init__()
         self.chunk_size = int(chunk_size)
         self.device = device
         self.rot_fn = rot_fn
         self.linear_fn = linear_fn
+        self.rot_d_fn = rot_d_fn
 
         self.q_cpu = _maybe_pin(weights_cpu[f"{key}.q"].cpu(), pin_memory)
         self.s_cpu = _maybe_pin(weights_cpu[f"{key}.s"].cpu(), pin_memory)
@@ -68,16 +70,18 @@ class ChunkedHead(nn.Module):
 
     @torch.inference_mode()
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.rot_fn is None:
-            from codec import rot as rot_fn
+        if self.rot_d_fn is not None:
+            z = self.rot_d_fn(x, self.d_gpu)
         else:
-            rot_fn = self.rot_fn
+            if self.rot_fn is None:
+                from codec import rot as rot_fn
+            else:
+                rot_fn = self.rot_fn
+            z = rot_fn(x.float() * self.d_gpu.float()).to(x.dtype)
         if self.linear_fn is None:
             from packed_ops import linear as linear_fn
         else:
             linear_fn = self.linear_fn
-
-        z = rot_fn(x.float() * self.d_gpu.float()).to(x.dtype)
         parts: List[torch.Tensor] = []
         for start in range(0, self.vocab_size, self.chunk_size):
             end = min(start + self.chunk_size, self.vocab_size)
@@ -93,11 +97,12 @@ class ChunkedHead(nn.Module):
 class _PackedMatrixPlaceholder(nn.Module):
     """Lightweight matrix module whose packed tensor references are swapped by LayerStreamer."""
 
-    def __init__(self, key_prefix: str, rot_fn=None, linear_fn=None):
+    def __init__(self, key_prefix: str, rot_fn=None, linear_fn=None, rot_d_fn=None):
         super().__init__()
         self.key_prefix = key_prefix
         self.rot_fn = rot_fn
         self.linear_fn = linear_fn
+        self.rot_d_fn = rot_d_fn
         self.q: Optional[torch.Tensor] = None
         self.s: Optional[torch.Tensor] = None
         self.d: Optional[torch.Tensor] = None
@@ -113,14 +118,17 @@ class _PackedMatrixPlaceholder(nn.Module):
         self.r = gpu_tensors.get(f"{k}.r")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.rot_fn is None:
-            from codec import rot as rot_fn
-        else:
-            rot_fn = self.rot_fn
         if self.linear_fn is None:
             from packed_ops import linear as linear_fn
         else:
             linear_fn = self.linear_fn
+        if self.rot_d_fn is not None:
+            z = self.rot_d_fn(x, self.d)
+            return linear_fn(z, self.q, self.s, self.g, self.r)
+        if self.rot_fn is None:
+            from codec import rot as rot_fn
+        else:
+            rot_fn = self.rot_fn
         z = rot_fn(x.float() * self.d.float())
         return linear_fn(z.to(x.dtype), self.q, self.s, self.g, self.r)
 
@@ -136,6 +144,7 @@ class LayerStreamer:
         pin_memory: bool = True,
         rot_fn=None,
         linear_fn=None,
+        rot_d_fn=None,
     ):
         self.layer_modules = layer_modules
         self.device = device
@@ -167,7 +176,9 @@ class LayerStreamer:
             norms: List[Tuple[nn.Module, str]] = []
             for name, sub in list(mod.named_modules()):
                 if isinstance(sub, nn.Linear):
-                    ph = _PackedMatrixPlaceholder(f"{name}.weight", rot_fn=rot_fn, linear_fn=linear_fn)
+                    ph = _PackedMatrixPlaceholder(
+                        f"{name}.weight", rot_fn=rot_fn, linear_fn=linear_fn, rot_d_fn=rot_d_fn
+                    )
                     mod.set_submodule(name, ph)
                     matrices.append(ph)
                 elif "layernorm" in name:

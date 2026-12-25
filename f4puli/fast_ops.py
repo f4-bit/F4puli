@@ -206,6 +206,18 @@ def _fast_expand_quad_chunk(
     tl.store(Out + i_local, w, mask=mask)
 
 
+def fast_rot_d(x: torch.Tensor, d: torch.Tensor, rot_fn=None) -> torch.Tensor:
+    """Fused (x.float() * d.float()) + FWHT-512 using NVRTC CUDA kernel when available."""
+    if x.is_cuda and x.dtype == torch.bfloat16 and d.dtype == torch.float32 and x.size(-1) % 512 == 0:
+        from f4puli.cuda_kernels import cuda_fused_rot_d_512, cuda_kernels_available
+
+        if cuda_kernels_available():
+            return cuda_fused_rot_d_512(x, d)
+    if rot_fn is None:
+        from codec import rot as rot_fn
+    return rot_fn(x.float() * d.float()).to(x.dtype)
+
+
 def fast_linear(
     x: torch.Tensor,
     q: torch.Tensor,
@@ -215,6 +227,7 @@ def fast_linear(
     row_chunk: int = 2048,
     block_m_ternary: int = 8,
     num_warps_ternary: int = 4,
+    use_cuda_nvrtc: bool = True,
 ) -> torch.Tensor:
     """Fast drop-in replacement for packed_ops.linear."""
     m = s.size(0)
@@ -222,6 +235,13 @@ def fast_linear(
     is_quad = g is None
 
     if x.numel() == k:
+        if use_cuda_nvrtc and x.is_cuda and x.dtype == torch.bfloat16 and k % 128 == 0:
+            from f4puli.cuda_kernels import cuda_kernels_available, cuda_quad_gemv, cuda_ternary_gemv
+
+            if cuda_kernels_available():
+                if is_quad:
+                    return cuda_quad_gemv(x, q, s)
+                return cuda_ternary_gemv(x, q, s, g, r)
         y = x.new_empty((*x.shape[:-1], m))
         xc = x.contiguous()
         if is_quad:

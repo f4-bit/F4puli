@@ -68,15 +68,19 @@ def _import_model_modules(model_dir: Path):
 
 
 class _GpuMatrix(nn.Module):
-    def __init__(self, d: Dict[str, torch.Tensor], k: str, rot_fn, linear_fn):
+    def __init__(self, d: Dict[str, torch.Tensor], k: str, rot_fn, linear_fn, rot_d_fn=None):
         super().__init__()
         self.q, self.s, self.d = d[k + ".q"], d[k + ".s"], d[k + ".d"]
         self.g = d.get(k + ".g")
         self.r = d.get(k + ".r")
         self._rot = rot_fn
         self._linear = linear_fn
+        self._rot_d = rot_d_fn
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._rot_d is not None:
+            z = self._rot_d(x, self.d)
+            return self._linear(z, self.q, self.s, self.g, self.r)
         z = self._rot(x.float() * self.d.float())
         return self._linear(z.to(x.dtype), self.q, self.s, self.g, self.r)
 
@@ -111,9 +115,10 @@ def load_model(
     unpack_mod = mods["unpack"]
     rot_fn = mods["codec"].rot
     if fast_kernels:
-        from f4puli.fast_ops import fast_linear as linear_fn
+        from f4puli.fast_ops import fast_linear as linear_fn, fast_rot_d as rot_d_fn
     else:
         linear_fn = mods["packed_ops"].linear
+        rot_d_fn = None
 
     cfg_raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     c = mods["MuseGlimmerTextConfig"](**cfg_raw["text_config"])
@@ -150,12 +155,13 @@ def load_model(
             pin_memory=pin_memory,
             rot_fn=rot_fn,
             linear_fn=linear_fn,
+            rot_d_fn=rot_d_fn,
         )
         del h_cpu
     else:
         h_gpu = load_file(str(model_dir / "head.st"), device=device)
         m.norm.weight = nn.Parameter(h_gpu["model.language_model.norm.weight"], requires_grad=False)
-        head = _GpuMatrix(h_gpu, "lm_head.weight", rot_fn, linear_fn)
+        head = _GpuMatrix(h_gpu, "lm_head.weight", rot_fn, linear_fn, rot_d_fn=rot_d_fn)
 
     scales = load_file(str(model_dir / "scales.st"), device="cpu")
     num_layers = len(m.layers)
@@ -170,7 +176,7 @@ def load_model(
             d_gpu = unpack_mod.layer(i, scales, device)
             for k, l in list(b.named_modules()):
                 if isinstance(l, nn.Linear):
-                    b.set_submodule(k, _GpuMatrix(d_gpu, k + ".weight", rot_fn, linear_fn))
+                    b.set_submodule(k, _GpuMatrix(d_gpu, k + ".weight", rot_fn, linear_fn, rot_d_fn=rot_d_fn))
                 elif "layernorm" in k:
                     l.weight = nn.Parameter(d_gpu[k + ".weight"], requires_grad=False)
 
@@ -181,6 +187,7 @@ def load_model(
         pin_memory=pin_memory,
         rot_fn=rot_fn,
         linear_fn=linear_fn,
+        rot_d_fn=rot_d_fn,
     )
     return m.eval(), head, streamer
 
