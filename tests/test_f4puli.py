@@ -1,0 +1,230 @@
+"""Unit and adversarial GPU tests for f4puli components (no 7 GB weights required)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import pytest
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from f4puli.kv_cache import GlobalKVCache
+from f4puli.memory_plan import compute_memory_plan, format_memory_plan
+from f4puli.offload import ChunkedHead, CpuEmbedding, LayerStreamer
+
+MODEL_DIR = Path(__file__).resolve().parent.parent / "models" / "Loyal-Puli-1.5-30B"
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _require_cuda():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+
+def _ref_global_attention(q, k, v, q_start_pos, scale):
+    m, n = q.shape[1], k.shape[1]
+    k_pos = torch.arange(n, device=q.device)[None, :]
+    q_pos = (q_start_pos + torch.arange(m, device=q.device))[:, None]
+    mask = k_pos <= q_pos
+    return F.scaled_dot_product_attention(
+        q.transpose(1, 2).float(),
+        k.transpose(1, 2).float(),
+        v.transpose(1, 2).float(),
+        attn_mask=mask,
+        enable_gqa=True,
+        scale=scale,
+    ).transpose(1, 2)
+
+
+# --- memory_plan tests ---
+
+def test_memory_plan_scales_and_bounds():
+    if not (MODEL_DIR / "config.json").is_file():
+        pytest.skip("model config.json not present")
+    p16 = compute_memory_plan(MODEL_DIR, max_context=16384, offload_layers=0, kv_dtype="bf16")
+    p256_bf16 = compute_memory_plan(MODEL_DIR, max_context=262144, offload_layers=8, kv_dtype="bf16")
+    p256_fp8 = compute_memory_plan(MODEL_DIR, max_context=262144, offload_layers=12, kv_dtype="fp8")
+
+    # 13 global layers * 2 * 1024 * 2 * 128 * 2 = 13 MiB per 1K tokens in BF16
+    assert p256_bf16.vram_kv_global == 256 * 13 * 1024 * 1024
+    assert p256_fp8.vram_kv_global < p256_bf16.vram_kv_global * 0.55
+    assert p16.vram_kv_local == p256_fp8.vram_kv_local
+    text = format_memory_plan(p256_fp8)
+    assert "TOTAL EST. PEAK VRAM" in text
+
+    with pytest.raises(ValueError):
+        compute_memory_plan(MODEL_DIR, max_context=0)
+    with pytest.raises(ValueError):
+        compute_memory_plan(MODEL_DIR, max_context=16384, kv_dtype="fp4")
+    with pytest.raises(ValueError):
+        compute_memory_plan(MODEL_DIR, max_context=16384, offload_layers=99)
+
+
+# --- CpuEmbedding tests ---
+
+def test_cpu_embedding_matches_cuda_exact():
+    _require_cuda()
+    if str(MODEL_DIR) not in sys.path:
+        sys.path.insert(0, str(MODEL_DIR))
+    from codec import pack3, unpack
+
+    torch.manual_seed(0)
+    vocab, hidden = 64, 128
+    raw = torch.randint(0, 8, (vocab, hidden), dtype=torch.uint8)
+    q = pack3(raw)
+    s = torch.rand((vocab, hidden // 64), dtype=torch.float32) * 0.1
+    d_cpu = {
+        "model.language_model.embed_tokens.weight.q": q,
+        "model.language_model.embed_tokens.weight.s": s,
+    }
+    emb_cpu = CpuEmbedding(d_cpu, eps=1e-5, unpack_fn=unpack, target_device=DEVICE)
+    ids = torch.tensor([[0, 5, 63, 1]], device=DEVICE)
+    y_cpu = emb_cpu(ids)
+
+    # Reference directly on CUDA
+    d_gpu = {k: v.to(DEVICE) for k, v in d_cpu.items()}
+    a = unpack({k: (v[ids.flatten()] if v.ndim > 1 else v) for k, v in d_gpu.items()}, "model.language_model.embed_tokens.weight").float()
+    y_gpu = (a * torch.pow(a.square().mean(-1, True) + 1e-5, -0.5)).bfloat16().view(*ids.shape, -1)
+
+    assert y_cpu.device.type == "cuda"
+    assert torch.equal(y_cpu, y_gpu)
+
+
+# --- ChunkedHead tests ---
+
+def test_chunked_head_non_divisible_vocab_parity():
+    _require_cuda()
+    if str(MODEL_DIR) not in sys.path:
+        sys.path.insert(0, str(MODEL_DIR))
+    from codec import pack4, rot
+    from packed_ops import linear
+
+    torch.manual_seed(42)
+    # Non-divisible vocab size (1000 % 300 != 0)
+    vocab, k = 1000, 512
+    q_raw = torch.randint(0, 16, (vocab, k), dtype=torch.uint8)
+    q = pack4(q_raw)
+    s = (torch.rand((vocab, k // 64), dtype=torch.float32) * 0.05).bfloat16()
+    d = torch.randn((k,), dtype=torch.float32)
+
+    weights_cpu = {"lm_head.weight.q": q, "lm_head.weight.s": s, "lm_head.weight.d": d}
+    head = ChunkedHead(weights_cpu, chunk_size=300, device=DEVICE, pin_memory=True, rot_fn=rot, linear_fn=linear)
+
+    x = torch.randn((1, 1, k), device=DEVICE, dtype=torch.bfloat16)
+    y_chunked = head(x)
+
+    z = rot(x.float() * d.to(DEVICE).float()).to(x.dtype)
+    y_ref = linear(z, q.to(DEVICE), s.to(DEVICE), None, None)
+
+    assert y_chunked.shape == (1, 1, vocab)
+    assert torch.allclose(y_chunked, y_ref, atol=1e-3, rtol=1e-3)
+    assert int(y_chunked.argmax()) == int(y_ref.argmax())
+
+
+# --- GlobalKVCache tests ---
+
+@pytest.mark.parametrize("dtype_mode", ["bf16", "int8", "fp8"])
+def test_global_kv_cache_prefill_decode_and_rewind(dtype_mode):
+    _require_cuda()
+    torch.manual_seed(7)
+    limit = 64
+    chunk_size = 13  # intentionally non-divisible
+    scale = 1.0 / (128 ** 0.5)
+    cache = GlobalKVCache(limit=limit, num_kv_heads=2, head_dim=128, dtype_mode=dtype_mode, device=DEVICE, chunk_size=chunk_size)
+
+    # Prefill 31 tokens (spans multiple chunks, tail partial)
+    k1 = torch.randn((1, 31, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    v1 = torch.randn((1, 31, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    q1 = torch.randn((1, 31, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    cache.update(0, k1, v1)
+    y1 = cache.attend(q1, total_len=31, q_start_pos=0, scale=scale)
+    ref1 = _ref_global_attention(q1, k1, v1, q_start_pos=0, scale=scale)
+    rel1 = float((y1.float() - ref1).norm() / ref1.norm())
+
+    # Decode 1 token at position 31
+    k2 = torch.randn((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    v2 = torch.randn((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    q2 = torch.randn((1, 1, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    cache.update(31, k2, v2)
+    y2 = cache.attend(q2, total_len=32, q_start_pos=31, scale=scale)
+    k_all = torch.cat([k1, k2], dim=1)
+    v_all = torch.cat([v1, v2], dim=1)
+    ref2 = _ref_global_attention(q2, k_all, v_all, q_start_pos=31, scale=scale)
+    rel2 = float((y2.float() - ref2).norm() / ref2.norm())
+
+    # Rewind & overwrite suffix starting at position 20 (simulating Recovery)
+    k3 = torch.randn((1, 5, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    v3 = torch.randn((1, 5, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    q3 = torch.randn((1, 5, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    cache.update(20, k3, v3)
+    y3 = cache.attend(q3, total_len=25, q_start_pos=20, scale=scale)
+    k_rew = torch.cat([k1[:, :20], k3], dim=1)
+    v_rew = torch.cat([v1[:, :20], v3], dim=1)
+    ref3 = _ref_global_attention(q3, k_rew, v_rew, q_start_pos=20, scale=scale)
+    rel3 = float((y3.float() - ref3).norm() / ref3.norm())
+
+    tol = 0.02 if dtype_mode == "bf16" else (0.04 if dtype_mode == "int8" else 0.10)
+    assert max(rel1, rel2, rel3) < tol, (dtype_mode, rel1, rel2, rel3)
+
+    # Boundary checks
+    with pytest.raises(ValueError):
+        cache.update(limit - 2, k3, v3)
+    with pytest.raises(ValueError):
+        cache.attend(q2, total_len=limit + 1, q_start_pos=31, scale=scale)
+
+
+# --- LayerStreamer tests ---
+
+class _DummyLayer(nn.Module):
+    def __init__(self, k=512):
+        super().__init__()
+        self.proj = nn.Linear(k, 64, bias=False)
+        self.input_layernorm = nn.RMSNorm(k)
+
+
+def test_layer_streamer_odd_and_zero_offload():
+    _require_cuda()
+    if str(MODEL_DIR) not in sys.path:
+        sys.path.insert(0, str(MODEL_DIR))
+    from codec import pack4, rot
+    from packed_ops import linear
+
+    torch.manual_seed(11)
+    k, m = 512, 64
+    layers = [_DummyLayer(k) for _ in range(3)]
+    cpu_dicts = {}
+    for i in range(3):
+        cpu_dicts[i] = {
+            "proj.weight.q": pack4(torch.randint(0, 16, (m, k), dtype=torch.uint8)),
+            "proj.weight.s": (torch.rand((m, k // 64), dtype=torch.float32) * 0.05).bfloat16(),
+            "proj.weight.d": torch.randn((k,), dtype=torch.float32),
+            "input_layernorm.weight": torch.ones((k,), dtype=torch.bfloat16),
+        }
+
+    # Test odd number of offloaded layers (3) across two sequential passes
+    streamer = LayerStreamer(layers, cpu_dicts, device=DEVICE, pin_memory=True, rot_fn=rot, linear_fn=linear)
+    x = torch.randn((1, 1, k), device=DEVICE, dtype=torch.bfloat16)
+
+    for _ in range(2):
+        outs = []
+        for i, layer in enumerate(layers):
+            nxt = i + 1 if i + 1 < len(layers) else None
+            with streamer.use(i, nxt):
+                h = layer.input_layernorm(x)
+                outs.append(layer.proj(h).clone())
+        # Reference direct computation
+        for i, out in enumerate(outs):
+            d = cpu_dicts[i]
+            z = rot(x.float() * d["proj.weight.d"].to(DEVICE).float()).to(x.dtype)
+            # input_layernorm with ones weight
+            h_ref = F.rms_norm(x, (k,), d["input_layernorm.weight"].to(DEVICE))
+            z = rot(h_ref.float() * d["proj.weight.d"].to(DEVICE).float()).to(x.dtype)
+            ref = linear(z, d["proj.weight.q"].to(DEVICE), d["proj.weight.s"].to(DEVICE), None, None)
+            assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
+
+    # Test N=0 no-op
+    noop = LayerStreamer([], {}, device=DEVICE)
+    assert not noop.is_offloaded(0)
+    with noop.use(0, None):
+        pass

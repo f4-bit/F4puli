@@ -1,0 +1,255 @@
+"""Selective CPU offloading with async double-buffered layer streaming and chunked LM head."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from typing import Dict, Iterator, List, Optional, Tuple
+
+import torch
+from torch import nn
+
+
+def _maybe_pin(tensor: torch.Tensor, pin_memory: bool) -> torch.Tensor:
+    if pin_memory and tensor.device.type == "cpu" and torch.cuda.is_available():
+        try:
+            return tensor.contiguous().pin_memory()
+        except RuntimeError:
+            return tensor.contiguous()
+    return tensor.contiguous()
+
+
+class CpuEmbedding(nn.Module):
+    """Keep 3-bit embedding.st in pageable CPU RAM and unpack only requested token rows."""
+
+    def __init__(self, weights_cpu: Dict[str, torch.Tensor], eps: float, unpack_fn, target_device: str = "cuda"):
+        super().__init__()
+        self.d = {k: v.cpu() for k, v in weights_cpu.items()}
+        self.eps = eps
+        self.unpack_fn = unpack_fn
+        self.target_device = target_device
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        k = "model.language_model.embed_tokens.weight"
+        ids_cpu = ids.detach().cpu().flatten()
+        sub = {s: (v[ids_cpu] if v.ndim > 1 else v) for s, v in self.d.items()}
+        a = self.unpack_fn(sub, k).float()
+        out = (a * torch.pow(a.square().mean(-1, True) + self.eps, -0.5)).bfloat16().view(*ids.shape, -1)
+        return out.to(self.target_device, non_blocking=False)
+
+
+class ChunkedHead(nn.Module):
+    """Stream 4-bit lm_head rows from CPU RAM in vocab chunks without holding a 714 MB GPU buffer."""
+
+    def __init__(
+        self,
+        weights_cpu: Dict[str, torch.Tensor],
+        key: str = "lm_head.weight",
+        chunk_size: int = 32768,
+        device: str = "cuda",
+        pin_memory: bool = True,
+        rot_fn=None,
+        linear_fn=None,
+    ):
+        super().__init__()
+        self.chunk_size = int(chunk_size)
+        self.device = device
+        self.rot_fn = rot_fn
+        self.linear_fn = linear_fn
+
+        self.q_cpu = _maybe_pin(weights_cpu[f"{key}.q"].cpu(), pin_memory)
+        self.s_cpu = _maybe_pin(weights_cpu[f"{key}.s"].cpu(), pin_memory)
+        self.d_gpu = weights_cpu[f"{key}.d"].to(device)
+        self.vocab_size = int(self.s_cpu.shape[0])
+
+        # Reusable GPU staging buffers for a single chunk
+        max_q_rows = min(self.chunk_size, self.vocab_size)
+        self._q_buf = torch.empty((max_q_rows, self.q_cpu.shape[1]), dtype=self.q_cpu.dtype, device=device)
+        self._s_buf = torch.empty((max_q_rows, self.s_cpu.shape[1]), dtype=self.s_cpu.dtype, device=device)
+
+    @torch.inference_mode()
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.rot_fn is None:
+            from codec import rot as rot_fn
+        else:
+            rot_fn = self.rot_fn
+        if self.linear_fn is None:
+            from packed_ops import linear as linear_fn
+        else:
+            linear_fn = self.linear_fn
+
+        z = rot_fn(x.float() * self.d_gpu.float()).to(x.dtype)
+        parts: List[torch.Tensor] = []
+        for start in range(0, self.vocab_size, self.chunk_size):
+            end = min(start + self.chunk_size, self.vocab_size)
+            rows = end - start
+            q_gpu = self._q_buf[:rows]
+            s_gpu = self._s_buf[:rows]
+            q_gpu.copy_(self.q_cpu[start:end], non_blocking=True)
+            s_gpu.copy_(self.s_cpu[start:end], non_blocking=True)
+            parts.append(linear_fn(z, q_gpu, s_gpu, None, None))
+        return torch.cat(parts, dim=-1)
+
+
+class _PackedMatrixPlaceholder(nn.Module):
+    """Lightweight matrix module whose packed tensor references are swapped by LayerStreamer."""
+
+    def __init__(self, key_prefix: str, rot_fn=None, linear_fn=None):
+        super().__init__()
+        self.key_prefix = key_prefix
+        self.rot_fn = rot_fn
+        self.linear_fn = linear_fn
+        self.q: Optional[torch.Tensor] = None
+        self.s: Optional[torch.Tensor] = None
+        self.d: Optional[torch.Tensor] = None
+        self.g: Optional[torch.Tensor] = None
+        self.r: Optional[torch.Tensor] = None
+
+    def bind(self, gpu_tensors: Dict[str, torch.Tensor]) -> None:
+        k = self.key_prefix
+        self.q = gpu_tensors[f"{k}.q"]
+        self.s = gpu_tensors[f"{k}.s"]
+        self.d = gpu_tensors[f"{k}.d"]
+        self.g = gpu_tensors.get(f"{k}.g")
+        self.r = gpu_tensors.get(f"{k}.r")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.rot_fn is None:
+            from codec import rot as rot_fn
+        else:
+            rot_fn = self.rot_fn
+        if self.linear_fn is None:
+            from packed_ops import linear as linear_fn
+        else:
+            linear_fn = self.linear_fn
+        z = rot_fn(x.float() * self.d.float())
+        return linear_fn(z.to(x.dtype), self.q, self.s, self.g, self.r)
+
+
+class LayerStreamer:
+    """Async double-buffered streaming of the last N decoder layers from pinned host RAM."""
+
+    def __init__(
+        self,
+        layer_modules: List[nn.Module],
+        layer_cpu_dicts: Dict[int, Dict[str, torch.Tensor]],
+        device: str = "cuda",
+        pin_memory: bool = True,
+        rot_fn=None,
+        linear_fn=None,
+    ):
+        self.layer_modules = layer_modules
+        self.device = device
+        self.offloaded_indices = sorted(layer_cpu_dicts.keys())
+        self._offloaded_set = set(self.offloaded_indices)
+        self.num_slots = min(2, len(self.offloaded_indices))
+        self.copy_stream: Optional[torch.cuda.Stream] = None
+        self.ready_events: List[torch.cuda.Event] = []
+        self.done_events: List[torch.cuda.Event] = []
+        self._slots: List[Optional[Dict[str, torch.Tensor]]] = [None] * self.num_slots
+        self._slot_for_layer: Dict[int, int] = {}
+        self._next_slot = 0
+        self._cpu_dicts: Dict[int, Dict[str, torch.Tensor]] = {}
+        self._bindings: Dict[int, Tuple[List[_PackedMatrixPlaceholder], List[Tuple[nn.Module, str]]]] = {}
+
+        if not self.offloaded_indices:
+            return
+
+        if device.startswith("cuda"):
+            self.copy_stream = torch.cuda.Stream(device=device)
+            self.ready_events = [torch.cuda.Event() for _ in range(self.num_slots)]
+            self.done_events = [torch.cuda.Event() for _ in range(self.num_slots)]
+
+        for idx in self.offloaded_indices:
+            pinned = {k: _maybe_pin(v.cpu(), pin_memory) for k, v in layer_cpu_dicts[idx].items()}
+            self._cpu_dicts[idx] = pinned
+            mod = layer_modules[idx]
+            matrices: List[_PackedMatrixPlaceholder] = []
+            norms: List[Tuple[nn.Module, str]] = []
+            for name, sub in list(mod.named_modules()):
+                if isinstance(sub, nn.Linear):
+                    ph = _PackedMatrixPlaceholder(f"{name}.weight", rot_fn=rot_fn, linear_fn=linear_fn)
+                    mod.set_submodule(name, ph)
+                    matrices.append(ph)
+                elif "layernorm" in name:
+                    norms.append((sub, f"{name}.weight"))
+            self._bindings[idx] = (matrices, norms)
+
+        # Pre-allocate reusable GPU buffers per slot from the first offloaded layer's layout
+        if self.num_slots > 0:
+            template = self._cpu_dicts[self.offloaded_indices[0]]
+            for slot in range(self.num_slots):
+                self._slots[slot] = {
+                    k: torch.empty(v.shape, dtype=v.dtype, device=device) for k, v in template.items()
+                }
+
+    def is_offloaded(self, layer_idx: int) -> bool:
+        return layer_idx in self._offloaded_set
+
+    def _copy_into_slot(self, slot: int, layer_idx: int) -> None:
+        src = self._cpu_dicts[layer_idx]
+        dst = self._slots[slot]
+        assert dst is not None
+        for k, v in src.items():
+            if k not in dst or dst[k].shape != v.shape or dst[k].dtype != v.dtype:
+                dst[k] = torch.empty(v.shape, dtype=v.dtype, device=self.device)
+            dst[k].copy_(v, non_blocking=True)
+
+    def prefetch(self, layer_idx: int) -> None:
+        if layer_idx not in self._offloaded_set or self.num_slots == 0:
+            return
+        if layer_idx in self._slot_for_layer:
+            return
+        slot = self._next_slot
+        self._next_slot = (self._next_slot + 1) % self.num_slots
+        # Evict any stale layer mapping pointing to this slot
+        for old_idx, old_slot in list(self._slot_for_layer.items()):
+            if old_slot == slot:
+                del self._slot_for_layer[old_idx]
+
+        if self.copy_stream is not None:
+            with torch.cuda.stream(self.copy_stream):
+                self.copy_stream.wait_event(self.done_events[slot])
+                self._copy_into_slot(slot, layer_idx)
+                self.ready_events[slot].record(self.copy_stream)
+        else:
+            self._copy_into_slot(slot, layer_idx)
+
+        self._slot_for_layer[layer_idx] = slot
+
+    def _bind(self, layer_idx: int, slot: int) -> None:
+        gpu_dict = self._slots[slot]
+        assert gpu_dict is not None
+        matrices, norms = self._bindings[layer_idx]
+        for ph in matrices:
+            ph.bind(gpu_dict)
+        for norm_mod, key in norms:
+            norm_mod.weight = nn.Parameter(gpu_dict[key], requires_grad=False)
+
+    @contextmanager
+    def use(self, layer_idx: int, next_layer_idx: Optional[int] = None) -> Iterator[None]:
+        if layer_idx not in self._offloaded_set:
+            if next_layer_idx is not None and next_layer_idx in self._offloaded_set:
+                self.prefetch(next_layer_idx)
+            yield
+            return
+
+        if layer_idx not in self._slot_for_layer:
+            self.prefetch(layer_idx)
+        slot = self._slot_for_layer[layer_idx]
+
+        if self.copy_stream is not None:
+            torch.cuda.current_stream(self.device).wait_event(self.ready_events[slot])
+
+        self._bind(layer_idx, slot)
+
+        if next_layer_idx is not None and next_layer_idx in self._offloaded_set and next_layer_idx != layer_idx:
+            self.prefetch(next_layer_idx)
+
+        try:
+            yield
+        finally:
+            if self.copy_stream is not None:
+                self.done_events[slot].record(torch.cuda.current_stream(self.device))
+            # Clear stale mapping after consumption
+            if self._slot_for_layer.get(layer_idx) == slot:
+                del self._slot_for_layer[layer_idx]
