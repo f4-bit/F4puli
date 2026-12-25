@@ -389,3 +389,13 @@ def test_cuda_ternary_and_quad_gemv_parity():
     ref_q = orig_linear(x, qh, sh, None, None)
     out_q = cuda_quad_gemv(x, qh, sh)
     assert torch.allclose(out_q, ref_q, atol=2e-2, rtol=2e-2)
+
+    # Regression REG-001: real checkpoint uses float16 for r, s (quad), and d
+    r_f16 = r.half()
+    assert torch.allclose(cuda_ternary_gemv(x, q, s, g, r_f16), orig_linear(x, q, s, g, r_f16), atol=2e-3, rtol=2e-3)
+    sh_f16 = sh.half()
+    assert torch.allclose(cuda_quad_gemv(x, qh, sh_f16), orig_linear(x, qh, sh_f16, None, None), atol=2e-2, rtol=2e-2)
+    from f4puli.cuda_kernels import cuda_fused_rot_d_512
+    from codec import rot
+    d_f16 = torch.randn((K,), device=DEVICE, dtype=torch.float16)
+    assert torch.allclose(cuda_fused_rot_d_512(x, d_f16), rot(x.float() * d_f16.float()).to(torch.bfloat16), atol=1e-2, rtol=1e-2)

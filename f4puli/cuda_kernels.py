@@ -30,6 +30,13 @@ __device__ __forceinline__ float bf16_to_f32(unsigned short h) {
     return __uint_as_float(((unsigned int)h) << 16);
 }
 
+__device__ __forceinline__ float fp16_to_f32(unsigned short h) {
+    // Exact hardware PTX IEEE-754 fp16 -> fp32 conversion (zero headers needed)
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
 __device__ __forceinline__ unsigned short f32_to_bf16(float f) {
     unsigned int u = __float_as_uint(f);
     unsigned int lsb = (u >> 16) & 1u;
@@ -61,10 +68,11 @@ __global__ void ternary_gemv_sm89(
     const unsigned char* __restrict__ Q,
     const unsigned char* __restrict__ Scale,
     const unsigned char* __restrict__ Gain,
-    const float* __restrict__ Ref,
+    const void* __restrict__ Ref,
     unsigned short* __restrict__ Y,
     int M,
-    int K
+    int K,
+    int r_is_fp16
 ) {
     // 8 warps per block = 256 threads, 1 warp per output row
     const int warp_id = threadIdx.x >> 5;
@@ -96,7 +104,14 @@ __global__ void ternary_gemv_sm89(
     const int k_s_stride = K >> 7;  // K / 128
     const int k_g_stride = K >> 6;  // K / 64
     const bool valid = (row < M);
-    const float ref = valid ? __ldg(Ref + row) : 0.0f;
+    float ref = 0.0f;
+    if (valid) {
+        if (r_is_fp16) {
+            ref = fp16_to_f32(__ldg(((const unsigned short*)Ref) + row));
+        } else {
+            ref = __ldg(((const float*)Ref) + row);
+        }
+    }
     const long long row_k = (long long)row * (long long)K;
     const unsigned char* row_s = Scale + (long long)row * k_s_stride;
     const unsigned char* row_g = Gain + (long long)row * k_g_stride;
@@ -171,7 +186,8 @@ __global__ void quad_gemv_sm89(
     const unsigned short* __restrict__ Scale,
     unsigned short* __restrict__ Y,
     int M,
-    int K
+    int K,
+    int s_is_fp16
 ) {
     // 4 warps per block = 128 threads, 1 warp per output row
     const int warp_id = threadIdx.x >> 5;
@@ -202,7 +218,8 @@ __global__ void quad_gemv_sm89(
                 const int lane2 = lane << 1;
                 const float x0 = sx[local_base + lane2 + 0];
                 const float x1 = sx[local_base + lane2 + 1];
-                const float sc = bf16_to_f32(__ldg(row_s + grp));
+                const unsigned short s_raw = __ldg(row_s + grp);
+                const float sc = s_is_fp16 ? fp16_to_f32(s_raw) : bf16_to_f32(s_raw);
                 const unsigned char byte = __ldg(row_q + (grp << 5) + lane);
                 const float v0 = (float)(byte & 15) - 7.5f;
                 const float v1 = (float)(byte >> 4) - 7.5f;
@@ -222,9 +239,10 @@ __global__ void quad_gemv_sm89(
 
 __global__ void fused_rot_d_512(
     const unsigned short* __restrict__ X,
-    const float* __restrict__ D,
+    const void* __restrict__ D,
     unsigned short* __restrict__ Y,
-    int K
+    int K,
+    int d_is_fp16
 ) {
     // 1 block of 256 threads per 512-element segment
     const int seg = blockIdx.x;
@@ -235,8 +253,18 @@ __global__ void fused_rot_d_512(
     __shared__ float buf[512];
     const int i0 = tid;
     const int i1 = tid + 256;
-    buf[i0] = bf16_to_f32(__ldg(X + base + i0)) * __ldg(D + d_base + i0);
-    buf[i1] = bf16_to_f32(__ldg(X + base + i1)) * __ldg(D + d_base + i1);
+    float d0, d1;
+    if (d_is_fp16) {
+        const unsigned short* D16 = (const unsigned short*)D;
+        d0 = fp16_to_f32(__ldg(D16 + d_base + i0));
+        d1 = fp16_to_f32(__ldg(D16 + d_base + i1));
+    } else {
+        const float* D32 = (const float*)D;
+        d0 = __ldg(D32 + d_base + i0);
+        d1 = __ldg(D32 + d_base + i1);
+    }
+    buf[i0] = bf16_to_f32(__ldg(X + base + i0)) * d0;
+    buf[i1] = bf16_to_f32(__ldg(X + base + i1)) * d1;
     __syncthreads();
 
     // 9-stage natural-order FWHT matching recursive [[H,H],[H,-H]] / sqrt(512)
@@ -403,7 +431,9 @@ def cuda_ternary_gemv(
     mod = get_module(dev_idx)
     stream = torch.cuda.current_stream(x.device).cuda_stream
     grid_x = (m + 7) // 8
-    mod._launch(mod.fn_ternary, grid_x, 256, [x.contiguous(), q, s, g, r, y, m, k], stream)
+    r_is_fp16 = 1 if r.dtype == torch.float16 else 0
+    assert r.dtype in (torch.float16, torch.float32), f"Unsupported Ref dtype: {r.dtype}"
+    mod._launch(mod.fn_ternary, grid_x, 256, [x.contiguous(), q, s, g, r, y, m, k, r_is_fp16], stream)
     return y
 
 
@@ -419,17 +449,20 @@ def cuda_quad_gemv(
     mod = get_module(dev_idx)
     stream = torch.cuda.current_stream(x.device).cuda_stream
     grid_x = (m + 3) // 4
-    mod._launch(mod.fn_quad, grid_x, 128, [x.contiguous(), q, s, y, m, k], stream)
+    s_is_fp16 = 1 if s.dtype == torch.float16 else 0
+    assert s.dtype in (torch.float16, torch.bfloat16), f"Unsupported Scale dtype: {s.dtype}"
+    mod._launch(mod.fn_quad, grid_x, 128, [x.contiguous(), q, s, y, m, k, s_is_fp16], stream)
     return y
 
 
 def cuda_fused_rot_d_512(x: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
     k = int(x.size(-1))
-    assert k % 512 == 0 and x.dtype == torch.bfloat16 and d.dtype == torch.float32
+    assert k % 512 == 0 and x.dtype == torch.bfloat16 and d.dtype in (torch.float16, torch.float32)
     y = torch.empty_like(x)
     total_segs = x.numel() // 512
     dev_idx = x.device.index or 0
     mod = get_module(dev_idx)
     stream = torch.cuda.current_stream(x.device).cuda_stream
-    mod._launch(mod.fn_rot, total_segs, 256, [x.contiguous(), d.contiguous(), y, k], stream)
+    d_is_fp16 = 1 if d.dtype == torch.float16 else 0
+    mod._launch(mod.fn_rot, total_segs, 256, [x.contiguous(), d.contiguous(), y, k, d_is_fp16], stream)
     return y

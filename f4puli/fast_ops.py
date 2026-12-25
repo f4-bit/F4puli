@@ -208,7 +208,7 @@ def _fast_expand_quad_chunk(
 
 def fast_rot_d(x: torch.Tensor, d: torch.Tensor, rot_fn=None) -> torch.Tensor:
     """Fused (x.float() * d.float()) + FWHT-512 using NVRTC CUDA kernel when available."""
-    if x.is_cuda and x.dtype == torch.bfloat16 and d.dtype == torch.float32 and x.size(-1) % 512 == 0:
+    if x.is_cuda and x.dtype == torch.bfloat16 and d.dtype in (torch.float16, torch.float32) and x.size(-1) % 512 == 0:
         from f4puli.cuda_kernels import cuda_fused_rot_d_512, cuda_kernels_available
 
         if cuda_kernels_available():
