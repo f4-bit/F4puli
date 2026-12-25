@@ -104,12 +104,16 @@ def load_model(
     head_chunk_size: int,
     offload_layers: int,
     pin_memory: bool,
+    fast_kernels: bool = True,
     device: str = "cuda",
 ):
     load_file = mods["load_file"]
     unpack_mod = mods["unpack"]
     rot_fn = mods["codec"].rot
-    linear_fn = mods["packed_ops"].linear
+    if fast_kernels:
+        from f4puli.fast_ops import fast_linear as linear_fn
+    else:
+        linear_fn = mods["packed_ops"].linear
 
     cfg_raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     c = mods["MuseGlimmerTextConfig"](**cfg_raw["text_config"])
@@ -193,6 +197,7 @@ class OptimizedStream:
         mods: dict,
         kv_dtype: str = "fp8",
         kv_chunk_size: int = 4096,
+        fast_kernels: bool = True,
         device: str = "cuda",
     ):
         self.model = model
@@ -202,6 +207,7 @@ class OptimizedStream:
         self.mods = mods
         self.kv_dtype = kv_dtype
         self.kv_chunk_size = kv_chunk_size
+        self.fast_kernels = fast_kernels
         self.device = device
         self._apply_rope = mods["apply_rotary_pos_emb"]
         self._flash_fn = mods["fa"].Flash.apply
@@ -290,6 +296,7 @@ class OptimizedStream:
                             dtype_mode=self.kv_dtype,
                             device=x.device.type if x.device.index is None else str(x.device),
                             chunk_size=self.kv_chunk_size,
+                            use_triton=self.fast_kernels,
                         )
                         self.global_cache[i] = gcache
                     gcache.update(self.at, k, v)
@@ -319,6 +326,7 @@ class OptimizedStream:
                     dtype_mode=self.kv_dtype,
                     device=self.device,
                     chunk_size=self.kv_chunk_size,
+                    use_triton=self.fast_kernels,
                 )
                 gcache.fill_synthetic(fill_len, seed=100 + i)
                 self.global_cache[i] = gcache
@@ -448,6 +456,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kv-dtype", choices=["bf16", "int8", "fp8"], default="fp8")
     ap.add_argument("--kv-chunk-size", type=int, default=4096)
     ap.add_argument("--no-pin-memory", action="store_true")
+    ap.add_argument("--fast-kernels", dest="fast_kernels", action="store_true", default=True)
+    ap.add_argument("--no-fast-kernels", dest="fast_kernels", action="store_false")
     ap.add_argument("--vram-budget-gb", type=float, default=7.0)
     ap.add_argument("--memory-plan", action="store_true", help="Print VRAM/RAM estimate and exit")
     ap.add_argument("--benchmark-context", type=int, default=None, help="Synthetic KV stress test length")
@@ -475,6 +485,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             kv_dtype=a.kv_dtype,
             pin_memory=pin_memory,
             vram_budget_gb=a.vram_budget_gb,
+            fast_kernels=a.fast_kernels,
         )
         print(format_memory_plan(plan))
         return 0
@@ -496,6 +507,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         head_chunk_size=a.head_chunk_size,
         offload_layers=a.offload_layers,
         pin_memory=pin_memory,
+        fast_kernels=a.fast_kernels,
         device="cuda",
     )
     load_s = time.perf_counter() - t0
@@ -508,7 +520,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         fill_len = max(0, total_ctx - n_prefill)
         limit = total_ctx + n_decode
         stream = OptimizedStream(
-            model, head, streamer, limit, mods, kv_dtype=a.kv_dtype, kv_chunk_size=a.kv_chunk_size
+            model,
+            head,
+            streamer,
+            limit,
+            mods,
+            kv_dtype=a.kv_dtype,
+            kv_chunk_size=a.kv_chunk_size,
+            fast_kernels=a.fast_kernels,
         )
         if fill_len > 0:
             stream.prefill_synthetic_global_kv(fill_len)
@@ -537,6 +556,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "offload_head": a.offload_head,
             "offload_layers": a.offload_layers,
             "head_chunk_size": a.head_chunk_size,
+            "fast_kernels": a.fast_kernels,
             "prefill_tok_s": round(n_prefill / max(prefill_s, 1e-6), 2),
             "decode_tok_s": round(n_decode / max(decode_s, 1e-6), 2),
             "peak_alloc_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),

@@ -48,6 +48,7 @@ class GlobalKVCache:
         dtype_mode: str = "fp8",
         device: str = "cuda",
         chunk_size: int = 4096,
+        use_triton: bool = True,
     ):
         if limit < 1:
             raise ValueError(f"limit must be >= 1, got {limit}")
@@ -62,6 +63,7 @@ class GlobalKVCache:
         self.dtype_mode = dtype_mode
         self.device = device
         self.chunk_size = int(chunk_size)
+        self.use_triton = bool(use_triton)
 
         shape = (1, self.limit, self.num_kv_heads, self.head_dim)
         scale_shape = (1, self.limit, self.num_kv_heads, 1)
@@ -162,7 +164,22 @@ class GlobalKVCache:
                 scale=scale,
             ).transpose(1, 2)
 
-        # Quantized path (int8 / fp8): chunked online softmax without materializing full BF16 KV
+        # Quantized path (int8 / fp8): prefer fused Triton FlashDecoding/FlashAttention
+        if self.use_triton and q.is_cuda:
+            from f4puli.flash_kv import flash_kv_attend
+
+            return flash_kv_attend(
+                q,
+                self.k,
+                self.k_scale,
+                self.v,
+                self.v_scale,
+                total_len=total_len,
+                q_start_pos=q_start_pos,
+                scale=scale,
+            )
+
+        # PyTorch fallback: chunked online softmax without materializing full BF16 KV
         group = num_q_heads // self.num_kv_heads
         # q_g: (1, num_kv_heads, group, q_len, head_dim) in FP32
         q_g = q.transpose(1, 2).reshape(1, self.num_kv_heads, group, q_len, self.head_dim).float()

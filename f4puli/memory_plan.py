@@ -95,6 +95,7 @@ def compute_memory_plan(
     kv_dtype: str = "fp8",
     pin_memory: bool = True,
     vram_budget_gb: float = 7.0,
+    fast_kernels: bool = True,
 ) -> MemoryPlan:
     model_path = Path(model_dir)
     cfg_path = model_path / "config.json"
@@ -172,7 +173,11 @@ def compute_memory_plan(
         vram_kv_global = num_global * 2 * (elems_per_layer + scales_per_layer)
 
     # _expand temp matrix in packed_ops.py during prefill (when prefill_chunk > 1)
-    vram_prefill_expand_peak = intermediate_size * hidden_size * 2 if prefill_chunk > 1 else 0
+    if prefill_chunk > 1:
+        eff_rows = min(intermediate_size, 2048) if fast_kernels else intermediate_size
+        vram_prefill_expand_peak = eff_rows * hidden_size * 2
+    else:
+        vram_prefill_expand_peak = 0
 
     # RAM accounting
     ram_normal = 0

@@ -228,3 +228,114 @@ def test_layer_streamer_odd_and_zero_offload():
     assert not noop.is_offloaded(0)
     with noop.use(0, None):
         pass
+
+
+# --- fast_ops tests ---
+
+def test_magic_multiplier_base3_exact_all_bytes():
+    for b in range(243):
+        for p in range(5):
+            if p == 0:
+                d = b
+            elif p == 1:
+                d = (b * 171) >> 9
+            elif p == 2:
+                d = (b * 57) >> 9
+            elif p == 3:
+                d = (b * 19) >> 9
+            else:
+                d = (b * 810) >> 16
+            z = d - 3 * ((d * 171) >> 9) - 1
+            ref = ((b // (3 ** p)) % 3) - 1
+            assert z == ref, f"Mismatch at b={b}, p={p}: got {z}, expected {ref}"
+
+
+@pytest.mark.parametrize("M,K", [(19968, 6656), (4096, 6656), (130, 512)])
+def test_fast_linear_ternary_decode_parity(M, K):
+    _require_cuda()
+    if str(MODEL_DIR) not in sys.path:
+        sys.path.insert(0, str(MODEL_DIR))
+    from packed_ops import linear as orig_linear
+    from f4puli.fast_ops import fast_linear
+
+    torch.manual_seed(123)
+    x = torch.randn((1, 1, K), device=DEVICE, dtype=torch.bfloat16)
+    q = torch.randint(0, 243, ((M * K + 4) // 5,), device=DEVICE, dtype=torch.uint8)
+    s = torch.randint(100, 150, (M, K // 128), device=DEVICE, dtype=torch.uint8)
+    g = torch.randint(0, 256, (M, K // 64), device=DEVICE, dtype=torch.uint8)
+    r = torch.ones((M,), device=DEVICE, dtype=torch.float32) * 0.01
+
+    ref = orig_linear(x, q, s, g, r)
+    out = fast_linear(x, q, s, g, r)
+    assert out.shape == ref.shape
+    # BF16 has 7 mantissa bits (~0.0039 ULP at magnitude 0.5-1.0); 2e-3 checks <=1 ULP rounding diff
+    assert torch.allclose(out, ref, atol=2e-3, rtol=2e-3), float((out.float() - ref.float()).abs().max())
+
+
+def test_fast_linear_ternary_prefill_chunked_and_quad():
+    _require_cuda()
+    if str(MODEL_DIR) not in sys.path:
+        sys.path.insert(0, str(MODEL_DIR))
+    from packed_ops import linear as orig_linear
+    from f4puli.fast_ops import fast_linear
+
+    torch.manual_seed(321)
+    # Ternary prefill with non-divisible M=4100 vs row_chunk=2048
+    M, K, S = 4100, 512, 17
+    x = torch.randn((1, S, K), device=DEVICE, dtype=torch.bfloat16)
+    q = torch.randint(0, 243, ((M * K + 4) // 5,), device=DEVICE, dtype=torch.uint8)
+    s = torch.randint(100, 150, (M, K // 128), device=DEVICE, dtype=torch.uint8)
+    g = torch.randint(0, 256, (M, K // 64), device=DEVICE, dtype=torch.uint8)
+    r = torch.ones((M,), device=DEVICE, dtype=torch.float32) * 0.01
+
+    ref = orig_linear(x, q, s, g, r)
+    out = fast_linear(x, q, s, g, r, row_chunk=2048)
+    assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
+
+    # 4-bit decode & prefill
+    M4, K4 = 1000, 512
+    q4 = torch.randint(0, 256, (M4, K4 // 2), device=DEVICE, dtype=torch.uint8)
+    s4 = (torch.rand((M4, K4 // 64), device=DEVICE, dtype=torch.float32) * 0.05).bfloat16()
+    xd = torch.randn((1, 1, K4), device=DEVICE, dtype=torch.bfloat16)
+    assert torch.allclose(fast_linear(xd, q4, s4, None, None), orig_linear(xd, q4, s4, None, None), atol=1e-3, rtol=1e-3)
+    xp = torch.randn((1, 11, K4), device=DEVICE, dtype=torch.bfloat16)
+    assert torch.allclose(fast_linear(xp, q4, s4, None, None, row_chunk=300), orig_linear(xp, q4, s4, None, None), atol=1e-3, rtol=1e-3)
+
+
+# --- flash_kv Triton tests ---
+
+@pytest.mark.parametrize("dtype_mode", ["int8", "fp8"])
+@pytest.mark.parametrize("total_len", [1, 37, 4097])
+def test_flash_kv_decode_matches_reference(dtype_mode, total_len):
+    _require_cuda()
+    from f4puli.flash_kv import flash_kv_attend
+
+    torch.manual_seed(99)
+    scale = 1.0 / (128 ** 0.5)
+    cache = GlobalKVCache(limit=total_len, dtype_mode=dtype_mode, device=DEVICE, use_triton=False)
+    cache.fill_synthetic(total_len, seed=42)
+    q = torch.randn((1, 1, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+
+    ref = cache.attend(q, total_len=total_len, q_start_pos=total_len - 1, scale=scale)
+    out = flash_kv_attend(q, cache.k, cache.k_scale, cache.v, cache.v_scale, total_len=total_len, q_start_pos=total_len - 1, scale=scale)
+    rel = float((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
+    assert rel < 0.015, (dtype_mode, total_len, rel)
+
+
+@pytest.mark.parametrize("dtype_mode", ["int8", "fp8"])
+@pytest.mark.parametrize("q_len,q_start_pos", [(17, 0), (65, 100)])
+def test_flash_kv_prefill_causal_offset(dtype_mode, q_len, q_start_pos):
+    _require_cuda()
+    from f4puli.flash_kv import flash_kv_attend
+
+    torch.manual_seed(77)
+    total_len = q_start_pos + q_len
+    scale = 1.0 / (128 ** 0.5)
+    cache = GlobalKVCache(limit=total_len, dtype_mode=dtype_mode, device=DEVICE, use_triton=False)
+    cache.fill_synthetic(total_len, seed=7)
+    q = torch.randn((1, q_len, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+
+    ref = cache.attend(q, total_len=total_len, q_start_pos=q_start_pos, scale=scale)
+    out = flash_kv_attend(q, cache.k, cache.k_scale, cache.v, cache.v_scale, total_len=total_len, q_start_pos=q_start_pos, scale=scale)
+    rel = float((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
+    assert rel < 0.015, (dtype_mode, q_len, q_start_pos, rel)
