@@ -96,3 +96,38 @@ Se agregaron dos módulos activos por defecto (`--fast-kernels`, desactivables c
 ### Siguiente frontera de velocidad
 - El decode es ahora prácticamente **plano de 16K a 256K (`2.49 → 2.47 tok/s`)** y **256K cabe en `6.34 GB` (`N=16`)**.
 - Para dar el siguiente salto real (`3 tok/s → 8–12+ tok/s`), el próximo paso es un **custom kernel CUDA C++/PTX** para las proyecciones ternarias (`packed_ops._mv`) evitando la sobrecarga de desempaquetado en Triton (donde cada proyección MLP aún toma `~1.50 ms` frente al techo físico de BW de `~0.12 ms`).
+
+---
+
+## 6. Milestone 4 — Kernels CUDA C++/NVRTC (`sm_89`) y análisis físico hacia `50+ tok/s`
+
+Se añadió **`f4puli/cuda_kernels.py`**, compilado en tiempo de ejecución vía `cuda.bindings.nvrtc` + `cuda.bindings.driver` (sin `nvcc` ni headers CUDA externos; conversión `cvt.f32.f16` por hardware y redondeo exacto IEEE-754 FP32↔BF16):
+- **`ternary_gemv_sm89`**: 8 warps/bloque (1 warp/fila), `X` en shared memory (`2048` floats), tabla `s_trit[256×8]` en shared memory (elimina serialización de *constant cache*), sin divisiones de 64 bits ni ramas en el bucle interno (`2.146 → 0.730 ms`, **`2.94×`**, `lin_rel = 0.000000–0.000007` en `layer-00.st` real).
+- **`quad_gemv_sm89`**: 1 warp/fila coalesced para matrices 4-bit (`k_proj`, `v_proj`, `lm_head`).
+- **`fused_rot_d_512`**: FWHT-512 natural en shared memory fusionada con `x * d` (`29.13 → 8.63 ms` en 364 llamadas, **`3.38×`**).
+- **Regresión corregida (`REG-001`):** soporte nativo para `r`, `d` y `s` (4-bit) en `torch.float16` del checkpoint real.
+- **Tests GPU:** `pytest tests/test_f4puli.py -q` -> **24/24 PASSED** (`7.72s`).
+
+### Paridad greedy (`64` tokens, `N=8`, `fp8`)
+- **64/64 tokens idénticos** al baseline sin offload (`bf16`).
+- `Peak alloc`: `5.389 GB` (`Reserved: 5.465 GB`), `Time: 17.71s` (**`3.61 tok/s` incl. prefill**, vs `31.28s` / `2.05 tok/s` en M2).
+
+### Evolución completa M2 → M3 (Triton) → M4 (CUDA C++/NVRTC)
+
+| Perfil (`fp8`) | VRAM Pico (`alloc` / `res.`) | Prefill (`tok/s`) | Decode (`tok/s`) | Speedup Decode vs M2 |
+|---|---:|---:|---:|---:|
+| **M4 Max Speed (`N=0`, `head=GPU`, `CTX=4K`)** | `6.766 / 6.839 GB` | **201.34** | **6.35** | **3.11×** |
+| **M4 Max Speed (`N=0`, `head=GPU`, `CTX=16K`)** | `6.835 / 6.967 GB` | **199.21** | **6.36** | **3.12×** |
+| **M4 (`N=0`, `head_chunk=16K`, `CTX=16K`)** | `6.177 / 6.319 GB` | **200.67** | **4.76** | **2.33×** |
+| **M4 Low-VRAM (`N=14`, `CTX=16K`)** | **`4.835 / 4.962 GB`** | **182.59** | **3.67** | **1.84×** |
+| **M4 Low-VRAM (`N=14`, `CTX=131K`)** | **`5.612 / 5.834 GB`** | **168.65** | **3.66** | **3.94×** |
+| **M4 Low-VRAM (`N=14`, `CTX=256K`)** | **`6.520 / 6.692 GB`** | **136.22** (**6.67×**) | **3.61** | **6.56×** |
+| **M4 Low-VRAM (`N=16`, `CTX=256K`)** | **`6.295 / 6.398 GB`** | **137.05** (**6.71×**) | **3.49** | **6.35×** |
+
+*(Referencia M2 en 256K/`N=14`: `7.550 GB` alloc, `20.42 tok/s` prefill, `0.55 tok/s` decode.)*
+
+### Análisis físico: ¿es alcanzable `50 tok/s` en la RTX 4060 Laptop?
+- **Techo físico de 1 token (autorregresivo puro):** cada token lee **`6.41 GB`** de pesos (`5.69 GB` capas + `0.71 GB` head). En GDDR6 128-bit (`256 GB/s`), el límite físico absoluto sin perder calidad es **`256 / 6.41 = 39.9 tok/s`** (~`25–33 tok/s` prácticos en `N=0` todo en VRAM).
+- **Por qué hoy estamos en `6.36 tok/s` (`N=0`) y cómo llegar a `50+ tok/s` sin empeorar métricas:**
+  1. **Saturar ancho de banda HBM (`6.36 → 22–30 tok/s`):** hoy `ternary_gemv_sm89` logra `~40 GB/s` efectivos porque `Q` está empaquetado en base-3 (5 trits/byte) y necesita LUT/reconstrucción por byte + overhead de lanzamiento PyTorch/ctypes (364 lanzamientos/token). Con **repacking en memoria a `2-bit` (4 trits/byte) o kernel `LUT-GEMV` estilo BitBLAS/Marlin + CUDA Graphs** (1 solo replay por token), es realista subir de `6.36 → 22–30 tok/s`.
+  2. **Cruzar `39.9 tok/s` hacia `50+ tok/s` (lossless):** requiere **Speculative Decoding exacto** (por ejemplo, un *draft model* pequeño / n-gram / Medusa / EAGLE que proponga 5–7 tokens y se verifiquen en **1 sola pasada** de `6.41 GB`). Con `22–28 tok/s` base y `~2.0–2.5×` de aceptación lossless, **`50+ tok/s` es físicamente alcanzable con 0% pérdida de calidad** en `N=0` (contextos cortos/medios).

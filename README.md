@@ -44,9 +44,9 @@ Laboratorio de investigación open source para ejecutar **`LoyalAI/Loyal-Puli-1.
 
 - `README.md`: Contexto, restricciones medidas, hoja de ruta y análisis de alternativas.
 - `docs/audit.md`: Auditoría verificada (`archivo:linea`) del runner y configuración de `LoyalAI/Loyal-Puli-1.5-30B`.
-- `docs/benchmarks.md`: Resultados verificados de paridad (`64/64` exacta), escalado 16K–256K y comparativa A/B con custom kernels Triton.
-- `f4puli/` y `run.py`: Runner CUDA optimizado (`--memory-plan`, offloading asíncrono con double buffering, `ChunkedHead`, `GlobalKVCache` FP8/INT8/BF16, `fast_ops.py` y `flash_kv.py`).
-- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`22/22 PASSED`).
+- `docs/benchmarks.md`: Resultados verificados de paridad (`64/64` exacta), escalado 16K–256K y evolución **M2 → M3 (Triton) → M4 (CUDA C++/NVRTC)**.
+- `f4puli/` y `run.py`: Runner CUDA optimizado (`--memory-plan`, offloading asíncrono con double buffering, `ChunkedHead`, `GlobalKVCache` FP8/INT8/BF16, `fast_ops.py`, `flash_kv.py` y `cuda_kernels.py` vía NVRTC).
+- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`24/24 PASSED`).
 
 ## Uso rápido (WSL2 / Linux CUDA)
 
@@ -54,16 +54,19 @@ Laboratorio de investigación open source para ejecutar **`LoyalAI/Loyal-Puli-1.
 # Plan de memoria (dry-run, sin cargar pesos)
 python run.py --memory-plan --max-context 262144 --offload-layers 16 --head-chunk-size 16384 --kv-dtype fp8
 
-# Inferencia optimizada (fast kernels Triton activos por defecto; --no-fast-kernels para comparar)
-python run.py "Answer in one sentence. Why does ice float?" --strength low --max-tokens 128 --offload-layers 8 --kv-dtype fp8
+# Máxima velocidad (hasta 16K, head en GPU, ~6.84 GB alloc -> 6.36 tok/s decode)
+python run.py "Answer in one sentence. Why does ice float?" --strength low --max-tokens 128 --offload-layers 0 --no-offload-head --kv-dtype fp8
+
+# Bajo VRAM 256K (N=16, head chunked, 6.295 GB alloc -> 3.49 tok/s decode)
+python run.py "Answer in one sentence. Why does ice float?" --strength low --max-tokens 128 --max-context 262144 --offload-layers 16 --head-chunk-size 16384 --kv-dtype fp8
 ```
 
 ## Hallazgos destacados (`docs/benchmarks.md`)
 
-- **Paridad:** `64/64` tokens idénticos vs sin offload (`bf16`, `fp8` e `int8`), bajando el pico de VRAM de `7.407 GB` a `5.403 GB` (`-2.00 GB`).
-- **Contexto 256K (`262,144` tokens) en `< 6.5 GB`:** **`6.339 GB` alloc (`6.484 GB` reserved)** con `N=16`, **`125.34 tok/s` prefill** y **`2.58 tok/s` decode** (**4.69×** más rápido que Milestone 2).
-- **Decode plano de 16K a 256K:** gracias a **FlashDecoding FP8 (`f4puli/flash_kv.py`, 143.6× en atención global a 256K)**, el decode se mantiene en `2.49 → 2.47 tok/s` en todo el rango `16K–256K` y ahorra **`~0.99 GB` de VRAM** en todos los tamaños.
-- **Techo actual (`N=0`, 16K):** `6.220 GB` alloc, **`179.72 tok/s` prefill**, **`2.93 tok/s` decode**.
+- **Paridad:** `64/64` tokens idénticos vs sin offload (`bf16`, `fp8` e `int8`), bajando el pico de VRAM de `7.407 GB` a **`5.389 GB`** (`−2.02 GB`).
+- **Máxima velocidad (`N=0`, `head=GPU`, `CTX=16K`):** **`6.835 GB` alloc**, **`199.21 tok/s` prefill**, **`6.36 tok/s` decode** (**3.12×** vs M2).
+- **Contexto 256K (`262,144` tokens, `N=16`):** **`6.295 GB` alloc (`6.398 GB` reserved)**, **`137.05 tok/s` prefill** (**6.71×**), **`3.49 tok/s` decode** (**6.35×** vs M2 `0.55 tok/s`).
+- **Hacia `50+ tok/s`:** el techo físico de 1 token en GDDR6 256 GB/s es **`39.9 tok/s`** (`256 / 6.41 GB`). Superarlo sin perder calidad requiere **(1)** repacking 2-bit / LUT-GEMV + CUDA Graphs (`6.36 → 22–30 tok/s`) y **(2)** **Speculative Decoding exacto** (`×2.0–2.5` = **`50+ tok/s`** lossless).
 
 > **Nota:** Los pesos del modelo (`models/`, `*.st`, `*.safetensors`, `*.gguf`), notas locales de investigación (`research/`) y el registro de regresiones (`defects/`) están excluidos en `.gitignore`.
 
