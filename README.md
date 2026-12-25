@@ -44,25 +44,26 @@ Laboratorio de investigación open source para ejecutar **`LoyalAI/Loyal-Puli-1.
 
 - `README.md`: Contexto, restricciones medidas, hoja de ruta y análisis de alternativas.
 - `docs/audit.md`: Auditoría verificada (`archivo:linea`) del runner y configuración de `LoyalAI/Loyal-Puli-1.5-30B`.
-- `docs/benchmarks.md`: Resultados verificados de paridad (`64/64` exacta), escalado 16K–256K y barrido de `--offload-layers`.
-- `f4puli/` y `run.py`: Runner CUDA optimizado (`--memory-plan`, offloading asíncrono con double buffering, `ChunkedHead`, `GlobalKVCache` FP8/INT8/BF16).
-- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`7/7 PASSED`).
+- `docs/benchmarks.md`: Resultados verificados de paridad (`64/64` exacta), escalado 16K–256K y comparativa A/B con custom kernels Triton.
+- `f4puli/` y `run.py`: Runner CUDA optimizado (`--memory-plan`, offloading asíncrono con double buffering, `ChunkedHead`, `GlobalKVCache` FP8/INT8/BF16, `fast_ops.py` y `flash_kv.py`).
+- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`22/22 PASSED`).
 
 ## Uso rápido (WSL2 / Linux CUDA)
 
 ```bash
 # Plan de memoria (dry-run, sin cargar pesos)
-python run.py --memory-plan --max-context 262144 --offload-layers 18 --head-chunk-size 16384 --kv-dtype fp8
+python run.py --memory-plan --max-context 262144 --offload-layers 16 --head-chunk-size 16384 --kv-dtype fp8
 
-# Inferencia optimizada (preserva SHA256SUMS, --strength y recuperación de bucles)
+# Inferencia optimizada (fast kernels Triton activos por defecto; --no-fast-kernels para comparar)
 python run.py "Answer in one sentence. Why does ice float?" --strength low --max-tokens 128 --offload-layers 8 --kv-dtype fp8
 ```
 
 ## Hallazgos destacados (`docs/benchmarks.md`)
 
-- **Paridad:** `64/64` tokens idénticos vs sin offload (`bf16`, `fp8` e `int8`), bajando el pico de VRAM de `7.407 GB` a `5.587 GB` (`-1.82 GB`).
-- **Contexto 256K (`262,144` tokens):** ejecutado sin OOM en la RTX 4060 Laptop (`7.550 GB` pico con `N=14`, `4.6 GB` RSS, `0.55 tok/s` decode).
-- **Streaming casi gratis hoy:** pasar de `N=0` a `N=14` capas descargadas ahorra `1.34 GB` de VRAM con solo ~1.5% de caída (`2.04 → 2.01 tok/s`), porque el cuello de botella real está en `_mv` (`packed_ops.py`) y en la atención chunked FP32 a contexto largo.
+- **Paridad:** `64/64` tokens idénticos vs sin offload (`bf16`, `fp8` e `int8`), bajando el pico de VRAM de `7.407 GB` a `5.403 GB` (`-2.00 GB`).
+- **Contexto 256K (`262,144` tokens) en `< 6.5 GB`:** **`6.339 GB` alloc (`6.484 GB` reserved)** con `N=16`, **`125.34 tok/s` prefill** y **`2.58 tok/s` decode** (**4.69×** más rápido que Milestone 2).
+- **Decode plano de 16K a 256K:** gracias a **FlashDecoding FP8 (`f4puli/flash_kv.py`, 143.6× en atención global a 256K)**, el decode se mantiene en `2.49 → 2.47 tok/s` en todo el rango `16K–256K` y ahorra **`~0.99 GB` de VRAM** en todos los tamaños.
+- **Techo actual (`N=0`, 16K):** `6.220 GB` alloc, **`179.72 tok/s` prefill**, **`2.93 tok/s` decode**.
 
 > **Nota:** Los pesos del modelo (`models/`, `*.st`, `*.safetensors`, `*.gguf`), notas locales de investigación (`research/`) y el registro de regresiones (`defects/`) están excluidos en `.gitignore`.
 

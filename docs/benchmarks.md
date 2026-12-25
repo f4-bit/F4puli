@@ -60,3 +60,39 @@ Contrario a nuestra hipótesis teórica inicial (donde asumíamos que el *stream
 
 1. **Cuello de botella #1 (contexto corto/medio):** El kernel Triton `_mv` de `packed_ops.py` corre actualmente a **~2.04 tok/s (`~490 ms/tok`)** en la RTX 4060 Laptop GPU, por lo que el `copy_stream` asíncrono oculta por completo las transferencias PCIe de las 14 capas descargadas. Un **custom kernel CUDA/PTX o Triton GEMV/GEMM ternario vectorizado** (estilo BitBLAS/Marlin/LUT-GEMM) es la palanca de mayor impacto general.
 2. **Cuello de botella #2 (64K–256K):** `decode_tok_s` cae de `1.99` (16K) a `0.55 tok/s` (256K) porque nuestra atención *chunked online-softmax* descuantiza `K/V` a FP32 en bloques desde PyTorch. Sustituirla por un **custom kernel Triton/CUDA FlashDecoding FP8/INT8** eliminaría ese coste cuadrático de memoria/cómputo.
+
+---
+
+## 5. Milestone 3 — Custom Kernels Triton (Antes vs Después)
+
+Se agregaron dos módulos activos por defecto (`--fast-kernels`, desactivables con `--no-fast-kernels`):
+- **`f4puli/fast_ops.py`**: GEMV ternario multi-fila (`BLOCK_M=8`) con `EXP2_LUT` en L1, `Ref`/`Scale` hoist y desempaquetado base-3 en registros con multiplicadores mágicos exactos (`1.42×` sobre `_mv` en `19968×6656`) + **prefill por chunks de 2048 filas** (~27 MB pico temporal en lugar de ~265 MB).
+- **`f4puli/flash_kv.py`**: **FlashDecoding Split-K GQA 16:1** y **FlashAttention causal** en Triton para KV `fp8`/`int8` (Tensor Cores BF16 `tl.dot`, acumuladores FP32). En microbenchmark de 1 capa global: **`102.73 ms → 0.715 ms` a 256K (`143.6× speedup`, `rel_err = 0.00302`)**.
+- **Tests GPU:** `pytest tests/test_f4puli.py -v` -> **22/22 PASSED** (`7.52s`).
+
+### Paridad greedy con fast kernels (`64` tokens, `offload=8`, `fp8`)
+- **64/64 tokens idénticos** al baseline sin offload (`bf16`).
+- `Peak alloc`: `5.587 → 5.403 GB` (`Reserved: 5.673 → 5.461 GB`), `Time: 30.60s → 28.00s` (`2.09 → 2.29 tok/s` incl. prefill).
+
+### Comparativa A/B — Escalado de contexto (`fp8`, `head_chunk=16384`)
+
+| Contexto | VRAM Pico M2 → **M3** | Δ VRAM | Prefill M2 → **M3** (`tok/s`) | Decode M2 → **M3** (`tok/s`) | Speedup Decode |
+|---:|---:|---:|---:|---:|---:|
+| **16K (`N=14`)** | 5.867 → **4.877 GB** | **−0.99 GB** | 114.52 → **136.83** | 1.99 → **2.49** | **1.25×** |
+| **64K (`N=14`)** | 6.198 → **5.210 GB** | **−0.99 GB** | 64.41 → **151.77** | 1.34 → **2.50** | **1.87×** |
+| **131K (`N=14`)** | 6.642 → **5.654 GB** | **−0.99 GB** | 38.89 → **140.53** | 0.93 → **2.50** | **2.69×** |
+| **256K (`N=14`)** | 7.550 → **6.562 GB** | **−0.99 GB** | 20.42 → **123.62** (**6.05×**) | 0.55 → **2.47** | **4.49×** |
+| **256K (`N=16`)** | — → **6.339 GB** (`6.484` res.) | — | **125.34** | **2.58** | **4.69×** |
+
+### Barrido de `--offload-layers` con fast kernels (`CTX=16,384`, `fp8`, `head_chunk=16384`)
+
+| `--offload-layers` | `peak_alloc_gb` | `peak_reserved_gb` | `RSS` (MiB) | `prefill_tok_s` | `decode_tok_s` |
+|---:|---:|---:|---:|---:|---:|
+| **0** | 6.220 GB | 6.424 GB | 2,646.8 | **179.72** | **2.93** |
+| **4** | 5.997 GB | 6.170 GB | 3,140.7 | **176.21** | **2.88** |
+| **8** | 5.549 GB | 5.723 GB | 3,676.7 | **172.26** | **2.79** |
+| **14** | **4.877 GB** | **5.069 GB** | 4,478.5 | **173.00** | **2.67** |
+
+### Siguiente frontera de velocidad
+- El decode es ahora prácticamente **plano de 16K a 256K (`2.49 → 2.47 tok/s`)** y **256K cabe en `6.34 GB` (`N=16`)**.
+- Para dar el siguiente salto real (`3 tok/s → 8–12+ tok/s`), el próximo paso es un **custom kernel CUDA C++/PTX** para las proyecciones ternarias (`packed_ops._mv`) evitando la sobrecarga de desempaquetado en Triton (donde cada proyección MLP aún toma `~1.50 ms` frente al techo físico de BW de `~0.12 ms`).
