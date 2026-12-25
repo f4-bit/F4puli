@@ -17,8 +17,8 @@ Laboratorio de investigación open source para ejecutar **`LoyalAI/Loyal-Puli-1.
 
 | Fase | Alcance | Estado |
 |---|---|---|
-| **Fase 0** | Auditoría del entorno local (Python, PyTorch, CUDA, Triton, `transformers`, WSL2). | Pendiente |
-| **Fase 1** | Descarga ligera de código/configs y auditoría de `chat.py`, `config.json`, `pack.json` y kernels Triton (`docs/audit.md`). | Pendiente |
+| **Fase 0** | Auditoría del entorno local (Python, PyTorch, CUDA, Triton, `transformers`, WSL2). | Completada (`docs/audit.md`) |
+| **Fase 1** | Descarga ligera de código/configs y auditoría de `chat.py`, `config.json`, `pack.json` y kernels Triton (`docs/audit.md`). | Completada (`docs/audit.md`) |
 | **Fase 1B** | Control de memoria (`--max-context`, `--prefill`, `--memory-plan` dry-run con techo Windows). | Pendiente |
 | **Fase 2** | Offloading selectivo (`embedding.st` en CPU, `--offload-layers N` con double buffering, `head.st` en streaming por chunks de vocabulario). | Pendiente |
 | **Fase 3** | Cuantización del KV cache en las **13 capas globales** (39 locales permanecen en BF16), iniciando con atención chunked + *online softmax* (INT8/FP8). | Pendiente |
