@@ -1,0 +1,26 @@
+# Notas de investigacion y registro local de regresiones
+defects/
+research/
+
+# Pesos y modelos descargados (evitar subir archivos pesados)
+models/
+Puli1.5/
+*.st
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+
+# Entornos Python y caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+benchmarks/raw/
+.DS_Store
+Thumbs.db
