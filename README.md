@@ -19,10 +19,10 @@ Laboratorio de investigación open source para ejecutar **`LoyalAI/Loyal-Puli-1.
 |---|---|---|
 | **Fase 0** | Auditoría del entorno local (Python, PyTorch, CUDA, Triton, `transformers`, WSL2). | Completada (`docs/audit.md`) |
 | **Fase 1** | Descarga ligera de código/configs y auditoría de `chat.py`, `config.json`, `pack.json` y kernels Triton (`docs/audit.md`). | Completada (`docs/audit.md`) |
-| **Fase 1B** | Control de memoria (`--max-context`, `--prefill`, `--memory-plan` dry-run con techo Windows). | Pendiente |
-| **Fase 2** | Offloading selectivo (`embedding.st` en CPU, `--offload-layers N` con double buffering, `head.st` en streaming por chunks de vocabulario). | Pendiente |
-| **Fase 3** | Cuantización del KV cache en las **13 capas globales** (39 locales permanecen en BF16), iniciando con atención chunked + *online softmax* (INT8/FP8). | Pendiente |
-| **Fase 4** | Pruebas de paridad numérica (token a token vs original) y benchmarks a 16K, 64K, 131K y 256K tokens. | Pendiente |
+| **Fase 1B** | Control de memoria (`--max-context`, `--prefill`, `--memory-plan` dry-run con techo Windows). | Completada (`f4puli/memory_plan.py`) |
+| **Fase 2** | Offloading selectivo (`embedding.st` en CPU, `--offload-layers N` con double buffering, `head.st` en streaming por chunks de vocabulario). | Completada (`f4puli/offload.py`) |
+| **Fase 3** | Cuantización del KV cache en las **13 capas globales** (39 locales permanecen en BF16), con atención chunked + *online softmax* (INT8/FP8). | Completada (`f4puli/kv_cache.py`) |
+| **Fase 4** | Pruebas de paridad numérica (token a token vs original) y benchmarks a 16K, 64K, 131K y 256K tokens. | Completada (`docs/benchmarks.md`) |
 
 ## Otros enfoques y factibilidad de custom kernels
 
@@ -44,6 +44,25 @@ Laboratorio de investigación open source para ejecutar **`LoyalAI/Loyal-Puli-1.
 
 - `README.md`: Contexto, restricciones medidas, hoja de ruta y análisis de alternativas.
 - `docs/audit.md`: Auditoría verificada (`archivo:linea`) del runner y configuración de `LoyalAI/Loyal-Puli-1.5-30B`.
+- `docs/benchmarks.md`: Resultados verificados de paridad (`64/64` exacta), escalado 16K–256K y barrido de `--offload-layers`.
+- `f4puli/` y `run.py`: Runner CUDA optimizado (`--memory-plan`, offloading asíncrono con double buffering, `ChunkedHead`, `GlobalKVCache` FP8/INT8/BF16).
+- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`7/7 PASSED`).
+
+## Uso rápido (WSL2 / Linux CUDA)
+
+```bash
+# Plan de memoria (dry-run, sin cargar pesos)
+python run.py --memory-plan --max-context 262144 --offload-layers 18 --head-chunk-size 16384 --kv-dtype fp8
+
+# Inferencia optimizada (preserva SHA256SUMS, --strength y recuperación de bucles)
+python run.py "Answer in one sentence. Why does ice float?" --strength low --max-tokens 128 --offload-layers 8 --kv-dtype fp8
+```
+
+## Hallazgos destacados (`docs/benchmarks.md`)
+
+- **Paridad:** `64/64` tokens idénticos vs sin offload (`bf16`, `fp8` e `int8`), bajando el pico de VRAM de `7.407 GB` a `5.587 GB` (`-1.82 GB`).
+- **Contexto 256K (`262,144` tokens):** ejecutado sin OOM en la RTX 4060 Laptop (`7.550 GB` pico con `N=14`, `4.6 GB` RSS, `0.55 tok/s` decode).
+- **Streaming casi gratis hoy:** pasar de `N=0` a `N=14` capas descargadas ahorra `1.34 GB` de VRAM con solo ~1.5% de caída (`2.04 → 2.01 tok/s`), porque el cuello de botella real está en `_mv` (`packed_ops.py`) y en la atención chunked FP32 a contexto largo.
 
 > **Nota:** Los pesos del modelo (`models/`, `*.st`, `*.safetensors`, `*.gguf`), notas locales de investigación (`research/`) y el registro de regresiones (`defects/`) están excluidos en `.gitignore`.
 
