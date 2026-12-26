@@ -195,8 +195,6 @@ class DecodeGraphRunner:
         for i in range(self.resident_end, num_layers):
             next_i = i + 1 if i + 1 < num_layers else None
             with self.stream.streamer.use(i, next_i):
-                if is_chunked_head and i == num_layers - 1:
-                    self.head.prefetch_first()
                 x = self._run_layer(i, x, cos, sin)
         h_out = self.model.norm(x)
         tok = int(self.head(h_out)[0, 0].argmax())

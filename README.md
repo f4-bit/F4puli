@@ -73,9 +73,9 @@ python run.py "Answer in one sentence. Why does ice float?" --strength low --max
 
 ## Hallazgos destacados (`docs/benchmarks.md`)
 
-- **Máxima velocidad en 8 GB VRAM (`M8`, CUDA Graphs + `base-3 + dp4a` + Ring-Buffer Local KV):** **`6.77–6.84 GB` alloc**, **`1.54 GB` RSS**, **`174–178 tok/s` encode**, **`18.45 tok/s` decode (`4K`) / `18.33 tok/s` (`16K`)** (**`9.04×`** vs M2 `2.04 tok/s`), **`64/64` paridad exacta**.
-- **Contexto largo en 8 GB (`M10`, `ChunkedHead` async double-buffer + KV `int4` asimétrico min-max g32, `64/64` paridad exacta):**
-  - **`64K` (`N=0, head=GPU, int4`):** **`7.022 GB` alloc**, **`127.7 tok/s` encode**, **`17.66 tok/s` decode** (`64/64` exacta vs `fp8`).
+- **Máxima velocidad en 8 GB VRAM (`M11`, CUDA Graphs + `base-3 + dp4a` 2-row híbrido):** **`6.77–6.84 GB` alloc**, **`1.54 GB` RSS**, **`174–178 tok/s` encode**, **`18.49 tok/s` decode (`4K`) / `18.33 tok/s` (`16K`)** (**`9.06×`** vs M2 `2.04 tok/s`), **`64/64` paridad exacta**.
+- **Contexto largo en 8 GB (`M10–M11`, `ChunkedHead` async double-buffer + KV `int4` asimétrico min-max g32, `64/64` paridad exacta):**
+  - **`64K` (`N=0, head=GPU, int4`):** **`7.022 GB` alloc**, **`147.8 tok/s` encode**, **`17.71 tok/s` decode** (`64/64` exacta vs `fp8`).
   - **`131K` (`N=0, head_chunk=32K, int4`):** **`6.786 GB` alloc**, **`123.1 tok/s` encode**, **`10.46 tok/s` decode** (**`+13.0%`** vs M9 `9.26 tok/s`).
   - **`256K` (`N=8, head_chunk=16K, int4`):** **`6.543 GB` alloc**, **`88.4 tok/s` encode**, **`6.08 tok/s` decode** (**`11.1×`** vs M2 `0.55 tok/s`, **`−1.01 GB`**, `64/64` exacta vs `fp8`).
   - **`256K` (`N=14, head_chunk=16K, fp8`):** **`6.576 GB` alloc**, **`121.3 tok/s` encode**, **`4.95 tok/s` decode** (`64/64` exacta).

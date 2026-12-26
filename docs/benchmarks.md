@@ -308,3 +308,32 @@ Cambios principales:
   1. **Calidad:** `int4` asimétrico min-max alcanza **`64/64` paridad exacta** vs `fp8` en el prompt de prueba, eliminando la brecha de `48/64` de M9 a cambio de solo `+109 MB` @256K y `1` carga BF16 extra por grupo.
   2. **Solape `ChunkedHead` en `N=0` (`131K`):** con el enlace PCIe libre durante `graph.replay()`, el prefetch asíncrono sube `131K` de `9.26` a **`10.00` (`16K`) / `10.46 tok/s` (`32K`, `+13.0%`)**.
   3. **Contención PCIe en `N=14` (`256K`):** cuando el enlace PCIe Gen4 x8 ya está saturado por 14 capas offloaded, adelantar el `head` dentro de la capa `51` genera ligera contención (`5.10 → 4.95 tok/s`).
+
+---
+
+## 13. Milestone 11 (Camino A) — **Kernel `base-3 + dp4a` 2-row (`160.5 GB/s` en `mlp.gate_proj`) + Fix contención PCIe**
+
+### Microbenchmark en `layer-00.st` real (`base-3`, `0 B` extra VRAM)
+
+| Variante | `mlp.gate_proj` (`19968×6656`) | `mlp.down_proj` (`6656×19968`) | `self_attn.q_proj` (`4096×6656`) |
+|---|---:|---:|---:|
+| `V0_u64` (`wpb=8`, base M7–M10) | `0.236 ms` (`125.9 GB/s`) | **`0.171 ms` (`174.2 GB/s`)** | **`0.042 ms` (`144.0 GB/s`)** |
+| Coalesced `uint32` + `__shfl_sync` (`v1`) | `0.261 ms` (`113.9 GB/s`) | `0.192 ms` (`154.6 GB/s`) | `0.043 ms` (`142.9 GB/s`) |
+| Coalesced + `unpack` en registros (`v2`) | `0.764 ms` (`38.9 GB/s`) | `0.760 ms` (`39.1 GB/s`) | `0.158 ms` (`38.6 GB/s`) |
+| `b3_u16` (LUT `512 B`, `wpb=8`) | `0.192 ms` (`154.7 GB/s`) | `0.189 ms` (`157.1 GB/s`) | `0.044 ms` (`137.8 GB/s`) |
+| **`b3_u64_2row` (`wpb=8`, 2 filas/warp)** | **`0.185 ms` (`160.5 GB/s`, `+27.5%`)** | `0.192 ms` (`154.5 GB/s`) | `0.042 ms` (`146.2 GB/s`) |
+
+- **Integración (`f4puli/cuda_kernels.py`):** dispatch híbrido automático — usa `ternary_base3_dp4a_2row_gemv_sm89` cuando `M >= 2 * K` (`mlp.gate_proj` y `mlp.up_proj`, 104 proyecciones/token) y mantiene `V0_u64` para `mlp.down_proj` (`174.2 GB/s`) y atención.
+- **Fix contención PCIe (`f4puli/cuda_graph.py`):** retirado `head.prefetch_first()` dentro de la capa 51 cuando `N > 0`, manteniéndolo solo en `N == 0` (`131K`).
+- **Tests GPU:** `pytest tests/test_f4puli.py -v` -> **33/33 PASSED** (`8.40s`).
+- **Paridad real (64 tokens greedy):** **`64/64` exacta** en `fp8` y en `int4` asimétrico (`6.84s`, `9.35 tok/s` incl. prefill).
+
+### Benchmarks end-to-end en 8 GB VRAM (`--cuda-graph`)
+
+| Contexto | Perfil | VRAM Pico (`alloc` / `res.`) | `RSS` (MiB) | Prefill (`tok/s`) | **Decode (`tok/s`)** |
+|---:|---|---:|---:|---:|---:|
+| **4K** | `N=0, head=GPU, fp8` (`64` decode) | **`6.766 / 6.914 GB`** | `1,539.2` | `177.08` | **`18.49`** (`54.1 ms/tok`) |
+| **64K** | `N=0, head=GPU, int4-asym` (`32` decode) | **`7.022 / 7.174 GB`** | `1,601.9` | **`147.83`** | **`17.71`** (`56.5 ms/tok`) |
+| **256K** | `N=14, head_chunk=16K, fp8` (`32` decode) | **`6.576 / 6.818 GB`** | `4,488.9` | `121.10` | **`4.96`** (`201.6 ms/tok`) |
+
+- **Conclusión honesta (Camino A → Camino B):** aunque `mlp.gate_proj` aislado aceleró `+27.5%`, en el grafo completo de 52 capas el impacto end-to-end es marginal (`18.45 → 18.49 tok/s`, `17.66 → 17.71 tok/s`) porque el resto del paso está acotado por `fused_rot_d_512_q16`, `RMSNorm`/atención, `lm_head` y el bus GDDR6. El salto real para `256K` y `4K–64K` está en **Camino B (`ShadowKV / Quest`)** y **Camino C (`Self-Speculative`)**.
