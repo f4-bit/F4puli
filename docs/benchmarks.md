@@ -483,3 +483,26 @@ Script: `research/bench_long_quality.py` (en `.gitignore`). **Tarea doble** sobr
 | **Promedio ponderado** | **`1.44B`** | **`28.11%`** | **`43.78%`** | **`28.10%`** |
 
 - **Entropía de Shannon:** `H(0.2811, 0.4378, 0.2811) ≈ 1.550 bits/trit` frente a `1.600 bits/trit` del empaquetado base-3 actual (5 trits/byte). Por tanto, una compresión sin pérdida estilo BITCOS solo ahorraría **~3.1%** en disco/VRAM (~`160 MB` sobre `5.15 GB` ternarios) — **no** es la palanca prioritaria para VRAM en `base-3`, aunque skipping de ceros sí podría aportar en cómputo.
+
+---
+
+## 19. Fusión selectiva en `main` — `exp/fast-prefill-prefix` + `exp/turboquant-kv` (`tq3`) + fixes de sinergia
+
+Se fusionaron ambas ramas ganadoras en `main` (conservando `origin/exp/shadow-quest-v2` como referencia sin fusionar, ya que bajó agujas exactas `3/4 → 2/4`, añadió `+218 MB` VRAM en `1M` y redujo `1M` de `14.94 → 14.33 tok/s`). Además se aplicaron 3 mejoras de sinergia:
+- **Fix A (`REG-003`, `f4puli/offload.py`):** propiedades `.m` y `.k_dim` en `_PackedMatrixPlaceholder` (habilita `DecodeGraphRunner` con `--offload-layers > 0`, ej. `256K` `tq3` con `N=4`).
+- **Fix B (`f4puli/flash_kv.py`):** `block_m=16, num_stages=1` en `_flash_kv_prefill_tq3` para reducir presión de registros (`7.0×–9.6×` más rápido en prefill largo).
+- **Fix C (`f4puli/prefix_cache.py`):** nuevos perfiles **`dense131k`** (`tq3`, `N=0, head=GPU`) y **`dense256k`** (`tq3`, `N=0, head_chunk=32K`) en `PROFILE_PRESETS`.
+- **Tests GPU en `main`:** `python -m pytest tests/test_f4puli.py -v` -> **`49/49 PASSED`** (`16.20s`).
+
+### Calidad `16,294` tokens (`dense_tq3` vs baseline `dense_fp8` / `dense_int4` / `shadow_int4`)
+- **`dense_tq3` (Hadamard-128 + 3-bit asim. g64, `56 B/head`, `0.763 GB` @256K):** **`4/4` agujas**, **`5/5` partidas**, **`TOTAL: 1035` (`sum_ok=True`)**, `14.53 tok/s` decode, `295.01 tok/s` prefill (`55.2s`), `6.848 / 7.074 GB` VRAM, `1,933.0 MiB` RSS.
+
+### Benchmarks combinados en `main` (`tq3` denso + `fast-prefill-prefix` + `REG-003`)
+
+| Escenario | Perfil | VRAM Pico (`alloc` / `res.`) | `RSS` (MiB) | **Prefill (`tok/s`)** | **Decode (`tok/s`)** | Mejora |
+|---|---|---:|---:|---:|---:|---|
+| **`4K` real (`advance 512`)** | `N=0, head=GPU, fp8` | `6.835 GB` alloc | — | **`322.46`** (`12.70s`) | **`19.78`** | **`~2×` prefill** (sin `_pending_tail`) |
+| **Multi-turno `PrefixSession`** | LCP rollback (`163/182` tok) | `6.872 GB` alloc | — | `TTFT 519.6 ms` | **`19.64`** | **`prefix_hit: true` real!** |
+| **`131K` denso (`tq3`)** | **`N=0, head=GPU`** (`dense131k`) | **`7.148 / 7.371 GB`** | **`1,693.7`** | **`39.07`** (`7.0×` vs `5.58`) | **`15.75`** (`63.5 ms/tok`) | **`+50.6%`** vs `int4` (`10.46`) / **`+47.1%`** vs `shadow` (`10.71`) |
+| **`256K` denso (`tq3`)** | **`N=4, head=GPU`** (`REG-003` fix) | **`7.264 / 7.502 GB`** | **`2,182.1`** | **`27.38`** (`9.6×` vs `2.86`) | **`9.69`** (`103.2 ms/tok`) | **`+59.4%`** vs `int4` (`6.08`) / **`+90%`** vs `fp8` (`5.10`) / **`17.6×`** vs M2 (`0.55`) |
+| **`256K` denso (`tq3`)** | `N=0, head_chunk=32K` (`dense256k`) | **`7.005 / 7.325 GB`** | `2,738.8` | **`27.11`** (`9.5×` vs `2.86`) | **`8.60`** (`116.3 ms/tok`) | Margen VRAM extra (`−0.26 GB`) |

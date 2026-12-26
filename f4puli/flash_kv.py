@@ -1802,7 +1802,7 @@ def flash_kv_attend_tq3(
             q, k_q, k_s, k_m, v_q, v_s, v_m, pos_buf=pos_buf, scale=scale, num_splits=num_splits
         )
 
-    block_m = 32
+    block_m = 16
     block_n = 64
     q_rot = had128(q).contiguous()
     out_rot = torch.empty_like(q_rot)
@@ -1830,6 +1830,6 @@ def flash_kv_attend_tq3(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         num_warps=4,
-        num_stages=2,
+        num_stages=1,
     )
     return had128(out_rot)

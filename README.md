@@ -47,7 +47,7 @@ Laboratorio de investigación open source para ejecutar **`LoyalAI/Loyal-Puli-1.
 - `docs/benchmarks.md`: Resultados verificados de paridad, escalado 4K–1M y evolución **M2 → `main` integrado (`2.04 → 19.78 tok/s` @4K, `32.49 tok/s` código, `14.94 tok/s` @1M)**.
 - `docs/optimization_techniques.md`: Análisis técnico y hoja de ruta lossless (CUDA Graphs, fusión, Self-Speculative, Prefix Caching, KIVI, ShadowKV/Quest/InfLLM, async head prefetch).
 - `f4puli/`, `run.py` y `serve.py`: Runner CUDA optimizado + servidor OpenAI HTTP/SSE (`--memory-plan`, offloading asíncrono, `ChunkedHead`, `GlobalKVCache` FP8/INT8/INT4/BF16, `LocalRingKVCache`, `ShadowKVCache` + OpenMP gather, `PrefixSession`, `flash_kv.py`, `cuda_kernels.py` con `quad_dp4a` `246.3 GB/s`, `cuda_graph.py` completo/parcial/14-segmentos/speculative y `speculative.py`).
-- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`44/44 PASSED`).
+- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`49/49 PASSED`).
 
 ## Uso rápido (WSL2 / Linux CUDA)
 
@@ -64,8 +64,14 @@ python run.py "Answer in one sentence. Why does ice float?" --strength low --max
 # 64K completo en 8 GB VRAM (N=0, head=GPU, KV int4 -> 17.84 tok/s decode, 6.99 GB alloc)
 python run.py --benchmark-context 65536 --offload-layers 0 --no-offload-head --kv-dtype int4 --cuda-graph
 
-# Servidor OpenAI-compatible HTTP/SSE (perfiles: fast, long64k, long256k, long512k, long1m)
+# Servidor OpenAI-compatible HTTP/SSE (perfiles: fast, long64k, dense131k, dense256k, long256k, long512k, long1m)
 python serve.py --profile fast --port 8000
+
+# 131K denso en 8 GB VRAM (tq3 Hadamard-128 3-bit, N=0, head=GPU -> 15.75 tok/s decode, 4/4 agujas + 5/5 partidas)
+python run.py --benchmark-context 131072 --offload-layers 0 --no-offload-head --kv-dtype tq3 --cuda-graph
+
+# 256K denso rápido en 8 GB VRAM (tq3, N=4, head=GPU -> 9.69 tok/s decode, 7.26 GB alloc, 17.6x vs M2!)
+python run.py --benchmark-context 262144 --offload-layers 4 --no-offload-head --kv-dtype tq3 --cuda-graph
 
 # 1M (1,048,576 tokens — 100% del contexto nativo!) en 8 GB VRAM + 5.65 GB RAM -> 14.94 tok/s decode
 python run.py --benchmark-context 1048544 --benchmark-decode 32 --offload-layers 0 --no-offload-head --kv-mode shadow --kv-dtype int4 --shadow-top-pages 64 --cuda-graph
@@ -83,9 +89,12 @@ python run.py "Answer in one sentence. Why does ice float?" --strength low --max
 ## Hallazgos destacados (`docs/benchmarks.md`)
 
 - **Máxima velocidad en 8 GB VRAM (`main` integrado: `fused-cuda` + `shadow-cpp` + `usable-server`):** **`6.77 GB` alloc**, **`1.46 GB` RSS**, **`19.78 tok/s` decode (`4K`)** (**`9.70×`** vs M2 `2.04 tok/s`), `lm_head` 4-bit a **`246.3 GB/s` (`96.2%` GDDR6)**, **`64/64` paridad exacta**.
-- **Contexto largo en 8 GB (`M10–M11`, `ChunkedHead` async double-buffer + KV `int4` asimétrico min-max g32, `64/64` paridad exacta):**
+- **Contexto largo en 8 GB (`M10–M19`, `tq3` Hadamard-128 3-bit + `int4` asim. g32 + `ChunkedHead` async + prefill sin `_pending_tail`):**
+  - **`4K` real (`advance 512`):** **`322.46 tok/s` prefill** (`~2×` sin recomputación `_pending_tail`), **`19.78 tok/s` decode**; `PrefixSession` con **LCP rollback** real (`prefix_hit: true`, `163/182` tok, `19.64 tok/s`).
   - **`64K` (`N=0, head=GPU, int4`):** **`7.022 GB` alloc**, **`147.8 tok/s` encode**, **`18.77 tok/s` decode** (`64/64` exacta vs `fp8`).
-  - **`131K` (`N=0, head_chunk=32K, int4`):** **`6.786 GB` alloc**, **`123.1 tok/s` encode**, **`10.46 tok/s` decode** (**`+13.0%`** vs M9 `9.26 tok/s`).
+  - **`131K` denso (`N=0, head=GPU, tq3`):** **`7.148 / 7.371 GB`**, **`15.75 tok/s` decode** (**`+50.6%`** vs `int4` `10.46`, **`4/4` agujas + `5/5` partidas + suma exacta `1035`** en `16K` real).
+  - **`256K` denso (`N=4, head=GPU, tq3`):** **`7.264 / 7.502 GB`**, **`2.13 GB` RSS**, **`9.69 tok/s` decode** (**`+59.4%`** vs `int4` `6.08`, **`+90%`** vs `fp8` `5.10`, **`17.6×`** vs M2 `0.55`).
+  - **`256K` denso (`N=0, head_chunk=32K, tq3`):** **`7.005 / 7.325 GB`**, **`8.60 tok/s` decode** (preset `dense256k`).
   - **`256K` (`N=8, head_chunk=16K, int4`):** **`6.543 GB` alloc**, **`88.4 tok/s` encode**, **`6.08 tok/s` decode** (**`11.1×`** vs M2 `0.55 tok/s`, **`−1.01 GB`**, `64/64` exacta vs `fp8`).
   - **`256K` (`N=14, head_chunk=16K, fp8`):** **`6.576 GB` alloc**, **`121.1 tok/s` encode**, **`4.96 tok/s` decode** (`64/64` exacta).
 - **Contexto ultra-largo sparse (`ShadowKV / Quest` + OpenMP + `fused-cuda` — 52 capas + `lm_head` 100% en VRAM):**

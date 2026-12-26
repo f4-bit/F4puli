@@ -173,6 +173,16 @@ class _PackedMatrixPlaceholder(nn.Module):
         self.g: Optional[torch.Tensor] = None
         self.r: Optional[torch.Tensor] = None
 
+    @property
+    def m(self) -> int:
+        assert self.s is not None, "_PackedMatrixPlaceholder is not bound"
+        return int(self.s.size(0))
+
+    @property
+    def k_dim(self) -> int:
+        assert self.d is not None, "_PackedMatrixPlaceholder is not bound"
+        return int(self.d.size(0))
+
     def bind(self, gpu_tensors: Dict[str, torch.Tensor]) -> None:
         k = self.key_prefix
         self.q = gpu_tensors[f"{k}.q"]

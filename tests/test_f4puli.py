@@ -1139,3 +1139,16 @@ def test_optimized_stream_advance_no_pending_tail_recompute():
     assert calls == [512, 512, 512, 512]
     assert s.at == 2048
     assert s._pending_tail is None
+
+
+def test_packed_matrix_placeholder_exposes_m_and_k_dim():
+    from f4puli.offload import _PackedMatrixPlaceholder
+
+    ph = _PackedMatrixPlaceholder("self_attn.gate_proj.weight")
+    ph.bind({
+        "self_attn.gate_proj.weight.q": torch.zeros((32, 16), dtype=torch.uint8),
+        "self_attn.gate_proj.weight.s": torch.zeros((32, 1), dtype=torch.uint8),
+        "self_attn.gate_proj.weight.d": torch.zeros((512,), dtype=torch.float32),
+    })
+    assert ph.m == 32
+    assert ph.k_dim == 512
