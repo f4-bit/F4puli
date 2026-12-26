@@ -114,11 +114,65 @@ class PrefixSession:
         self._device = getattr(stream, "device", "cuda")
 
     def prepare_prefill(self, new_ids: List[int]) -> Tuple[int, List[int], bool]:
-        """Determine incremental delta tokens for exact prefix reuse."""
+        """Determine incremental delta tokens using exact append or LCP rollback."""
         n_cached = len(self.cached_ids)
-        if n_cached > 0 and len(new_ids) > n_cached and new_ids[:n_cached] == self.cached_ids:
-            return n_cached, new_ids[n_cached:], True
-        # Divergence or fresh conversation: reset cursors in-place (reuse allocated KV tensors)
+        if n_cached > 0:
+            max_cmp = min(n_cached, len(new_ids))
+            lcp = 0
+            while lcp < max_cmp and self.cached_ids[lcp] == new_ids[lcp]:
+                lcp += 1
+
+            # Case 1: strict append
+            if lcp == n_cached and len(new_ids) > n_cached:
+                return n_cached, new_ids[n_cached:], True
+
+            # Case 2: LCP rollback within sliding window (only when local caches are populated)
+            trim = n_cached - lcp
+            if 0 < lcp < n_cached and len(new_ids) > lcp and hasattr(self.stream, "c"):
+                win = int(self.stream.c.sliding_window) - 1
+                if trim < win:
+                    if getattr(self.stream, "kv_mode", "dense") == "shadow":
+                        from f4puli.shadow_kv import PAGE_SIZE
+
+                        aligned_lcp = (lcp // PAGE_SIZE) * PAGE_SIZE
+                        trim = n_cached - aligned_lcp
+                        lcp = aligned_lcp
+                    if lcp > 0 and trim < win:
+                        # Check local cache availability for sliding layers
+                        layer_types = getattr(self.stream.c, "layer_types", None)
+                        ok = True
+                        new_local = list(self.stream.local_cache)
+                        for i, entry in enumerate(self.stream.local_cache):
+                            is_local = layer_types is None or layer_types[i] == "sliding_attention"
+                            if not is_local:
+                                continue
+                            if entry is None:
+                                ok = False
+                                break
+                            k_past, v_past = entry
+                            keep = int(k_past.shape[1]) - trim
+                            if keep <= 0:
+                                ok = False
+                                break
+                            new_local[i] = (k_past[:, :keep].contiguous(), v_past[:, :keep].contiguous())
+                        if ok:
+                            if getattr(self.stream, "kv_mode", "dense") == "shadow":
+                                from f4puli.shadow_kv import PAGE_SIZE
+
+                                start_page = lcp // PAGE_SIZE
+                                for gc in getattr(self.stream, "global_cache", []):
+                                    if gc is not None and hasattr(gc, "k_min"):
+                                        gc.k_min[start_page:] = float("inf")
+                                        gc.k_max[start_page:] = -float("inf")
+                                        gc.cur_page_id = -1
+                            self.stream.local_cache = new_local
+                            self.stream.at = lcp
+                            if hasattr(self.stream, "_pending_tail"):
+                                self.stream._pending_tail = None
+                            self.cached_ids = self.cached_ids[:lcp]
+                            return lcp, new_ids[lcp:], True
+
+        # Case 3: divergence or fresh conversation -> reset cursors in-place (reuse allocated KV tensors)
         self.stream.at = 0
         self.stream.local_cache = [None] * len(self.stream.model.layers)
         if hasattr(self.stream, "_pending_tail"):

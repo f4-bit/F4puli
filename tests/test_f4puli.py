@@ -1065,3 +1065,77 @@ def test_openai_server_health_models_and_streaming_sse():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_prefix_session_lcp_rollback_trims_local_cache():
+    from f4puli.prefix_cache import PrefixSession
+
+    class _Cfg:
+        sliding_window = 16
+        layer_types = ["sliding_attention", "full_attention"]
+
+    class _Model:
+        layers = [object(), object()]
+
+    class _MockStream:
+        def __init__(self):
+            self.c = _Cfg()
+            self.end = 128
+            self.at = 10
+            self.device = "cpu"
+            self.kv_mode = "dense"
+            self.model = _Model()
+            self.local_cache = [
+                (torch.arange(10).view(1, 10, 1, 1).float(), torch.arange(10).view(1, 10, 1, 1).float()),
+                None,
+            ]
+            self.global_cache = [None, None]
+            self._pending_tail = ("stale",)
+
+    sess = PrefixSession(_MockStream(), None, None, use_cuda_graph=False)
+    sess.cached_ids = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+
+    # Diverge at index 7 (trim 3 tokens within window=15)
+    lcp, delta, hit = sess.prepare_prefill([10, 11, 12, 13, 14, 15, 16, 99, 100])
+    assert (lcp, delta, hit) == (7, [99, 100], True)
+    assert sess.stream.at == 7
+    assert sess.stream._pending_tail is None
+    assert sess.cached_ids == [10, 11, 12, 13, 14, 15, 16]
+    assert int(sess.stream.local_cache[0][0].shape[1]) == 7
+    assert sess.stream.local_cache[0][0].flatten().tolist() == [0, 1, 2, 3, 4, 5, 6]
+
+    # Divergence larger than sliding window forces clean reset
+    sess.cached_ids = list(range(30))
+    sess.stream.at = 30
+    lcp2, delta2, hit2 = sess.prepare_prefill([0, 1, 2, 999])
+    assert (lcp2, delta2, hit2) == (0, [0, 1, 2, 999], False)
+    assert sess.stream.at == 0
+    assert sess.cached_ids == []
+
+
+def test_optimized_stream_advance_no_pending_tail_recompute():
+    from f4puli.runner import OptimizedStream
+
+    class _Cfg:
+        sliding_window = 2048
+        max_position_embeddings = 8192
+
+    class _Model:
+        config = _Cfg()
+        layers = [object()]
+
+    s = OptimizedStream(_Model(), None, None, 4096, {"apply_rotary_pos_emb": None, "fa": type("FA", (), {"Flash": type("F", (), {"apply": None})})()})
+    calls = []
+
+    def _fake_step(part, *, return_all_hidden=False):
+        calls.append(int(part.shape[1]))
+        s.at += int(part.shape[1])
+        return torch.zeros((1, 1, 4))
+
+    s._step = _fake_step
+    inp = torch.zeros((1, 2048), dtype=torch.long)
+    for x in inp.split(512, dim=1):
+        s.advance(x)
+    assert calls == [512, 512, 512, 512]
+    assert s.at == 2048
+    assert s._pending_tail is None

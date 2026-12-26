@@ -378,21 +378,10 @@ class OptimizedStream:
         if ids.ndim != 2 or ids.shape[0] != 1 or not ids.shape[1] or self.at + ids.shape[1] > self.end:
             raise ValueError("Invalid prefill length")
         block = self.c.sliding_window
-        if self._pending_tail is not None:
-            tail, prior_local, prior_at = self._pending_tail
-            self._pending_tail = None
-            self.at = prior_at
-            ids = torch.cat((tail, ids), dim=1)
-            self.local_cache = list(prior_local)
+        self._pending_tail = None
         h = None
         for part in ids.split(block, dim=1):
-            partial = part.size(1) < block
-            if partial:
-                prior_local = self._snapshot_local()
-                prior_at = self.at
             h = self._step(part)
-            if partial:
-                self._pending_tail = (part.clone(), prior_local, prior_at)
         assert h is not None
         return h
 
