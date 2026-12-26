@@ -435,6 +435,44 @@ def flash_kv_write_decode_dyn(
     )
 
 
+@triton.jit
+def _flash_kv_reduce_splitk(
+    OutM,
+    OutL,
+    OutAcc,
+    Out,
+    num_splits,
+    GROUP: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    NUM_SPLITS_PAD: tl.constexpr,
+):
+    """Fused Split-K online-softmax reduction replacing ~12 PyTorch micro-ops per global layer."""
+    kv_h = tl.program_id(0)
+    offs_s = tl.arange(0, NUM_SPLITS_PAD)
+    s_mask = offs_s < num_splits
+    offs_g = tl.arange(0, GROUP)
+    offs_d = tl.arange(0, HEAD_DIM)
+
+    ml_ptrs = (kv_h * num_splits + offs_s[:, None]) * GROUP + offs_g[None, :]
+    m = tl.load(OutM + ml_ptrs, mask=s_mask[:, None], other=-float("inf"))
+    l = tl.load(OutL + ml_ptrs, mask=s_mask[:, None], other=0.0)
+
+    m_max = tl.max(m, axis=0)
+    alpha = tl.where((m > -float("inf")) & s_mask[:, None], tl.exp(m - m_max[None, :]), 0.0)
+    l_sum = tl.maximum(tl.sum(l * alpha, axis=0), 1e-20)
+
+    acc = tl.zeros((GROUP, HEAD_DIM), dtype=tl.float32)
+    for sp in range(num_splits):
+        a_sp = tl.load(OutM + (kv_h * num_splits + sp) * GROUP + offs_g)
+        w_sp = tl.where(a_sp > -float("inf"), tl.exp(a_sp - m_max), 0.0)
+        acc_ptrs = ((kv_h * num_splits + sp) * GROUP + offs_g[:, None]) * HEAD_DIM + offs_d[None, :]
+        acc += tl.load(OutAcc + acc_ptrs) * w_sp[:, None]
+
+    res = (acc / l_sum[:, None]).to(tl.bfloat16)
+    o_ptrs = (kv_h * GROUP + offs_g[:, None]) * HEAD_DIM + offs_d[None, :]
+    tl.store(Out + o_ptrs, res)
+
+
 def flash_kv_attend_decode_dyn(
     q: torch.Tensor,
     k_q: torch.Tensor,
@@ -485,16 +523,19 @@ def flash_kv_attend_decode_dyn(
         num_stages=2,
     )
 
-    m_max = out_m.amax(dim=1, keepdim=True)
-    alpha = torch.exp(out_m - m_max)
-    alpha = torch.where(torch.isfinite(out_m), alpha, torch.zeros_like(alpha))
-    l_sum = (out_l * alpha).sum(dim=1).clamp_min(1e-20).unsqueeze(-1)
-    acc_sum = (out_acc * alpha.unsqueeze(-1)).sum(dim=1)
-    res = (acc_sum / l_sum).to(q.dtype).reshape(1, num_q_heads, 1, head_dim).transpose(1, 2).contiguous()
-    if out is not None:
-        out.copy_(res)
-        return out
-    return res
+    dst = out if out is not None else torch.empty_like(q)
+    _flash_kv_reduce_splitk[(num_kv_heads,)](
+        out_m,
+        out_l,
+        out_acc,
+        dst,
+        num_splits,
+        GROUP=group,
+        HEAD_DIM=head_dim,
+        NUM_SPLITS_PAD=triton.next_power_of_2(num_splits),
+        num_warps=4,
+    )
+    return dst
 
 
 # --- Asymmetric min-max group-32 INT4 packed global KV cache kernels (80 B/head/tensor) ---
@@ -827,16 +868,19 @@ def flash_kv_attend_decode_int4_dyn(
         num_stages=2,
     )
 
-    m_max = out_m.amax(dim=1, keepdim=True)
-    alpha = torch.exp(out_m - m_max)
-    alpha = torch.where(torch.isfinite(out_m), alpha, torch.zeros_like(alpha))
-    l_sum = (out_l * alpha).sum(dim=1).clamp_min(1e-20).unsqueeze(-1)
-    acc_sum = (out_acc * alpha.unsqueeze(-1)).sum(dim=1)
-    res = (acc_sum / l_sum).to(q.dtype).reshape(1, num_q_heads, 1, head_dim).transpose(1, 2).contiguous()
-    if out is not None:
-        out.copy_(res)
-        return out
-    return res
+    dst = out if out is not None else torch.empty_like(q)
+    _flash_kv_reduce_splitk[(num_kv_heads,)](
+        out_m,
+        out_l,
+        out_acc,
+        dst,
+        num_splits,
+        GROUP=group,
+        HEAD_DIM=head_dim,
+        NUM_SPLITS_PAD=triton.next_power_of_2(num_splits),
+        num_warps=4,
+    )
+    return dst
 
 
 def flash_kv_attend_int4(

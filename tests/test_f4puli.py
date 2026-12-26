@@ -854,3 +854,52 @@ def test_global_kv_batch_dyn_cuda_graph(dtype_mode):
         ref = gc.attend(qn, total_len=pos + b_sz, q_start_pos=pos, scale=scale)
         rel = float((out_buf.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
         assert rel < 0.015, (dtype_mode, pos, rel)
+
+
+def test_cuda_quad_dp4a_and_multi_rot_parity():
+    _require_cuda()
+    if str(MODEL_DIR) not in sys.path:
+        sys.path.insert(0, str(MODEL_DIR))
+    from codec import rot
+    from packed_ops import linear as orig_linear
+    from f4puli.cuda_kernels import (
+        cuda_fused_rot_d_512_q16,
+        cuda_fused_rot_d_512_q16_2way,
+        cuda_fused_rot_d_512_q16_4way,
+        cuda_kernels_available,
+        cuda_quad_dp4a_gemv,
+    )
+
+    if not cuda_kernels_available():
+        pytest.skip("NVRTC CUDA kernels unavailable")
+    torch.manual_seed(2027)
+    K = 6656
+    x = torch.randn((1, 1, K), device=DEVICE, dtype=torch.bfloat16)
+    ds = [torch.randn((K,), device=DEVICE, dtype=torch.float16 if i % 2 == 0 else torch.float32) for i in range(4)]
+
+    # 2-way and 4-way must match single-call fused_rot_d_512_q16 bit-for-bit
+    singles = []
+    for d in ds:
+        xq, xs, xsum = cuda_fused_rot_d_512_q16(x, d)
+        singles.append((xq.clone(), xs.clone(), xsum.clone()))
+    r2 = cuda_fused_rot_d_512_q16_2way(x, ds[0], ds[1])
+    for w in range(2):
+        assert torch.equal(r2[w][0], singles[w][0])
+        assert torch.equal(r2[w][1], singles[w][1])
+        assert torch.equal(r2[w][2], singles[w][2])
+    r4 = cuda_fused_rot_d_512_q16_4way(x, ds[0], ds[1], ds[2], ds[3])
+    for w in range(4):
+        assert torch.equal(r4[w][0], singles[w][0])
+        assert torch.equal(r4[w][1], singles[w][1])
+        assert torch.equal(r4[w][2], singles[w][2])
+
+    # quad_dp4a_gemv parity on fp16 and bf16 scales
+    for M, s_dt in ((256, torch.float16), (1000, torch.bfloat16)):
+        q = torch.randint(0, 256, (M, K // 2), device=DEVICE, dtype=torch.uint8)
+        s = (torch.rand((M, K // 64), device=DEVICE, dtype=torch.float32) * 0.05).to(s_dt)
+        z_ref = rot(x.float() * ds[0].float()).to(torch.bfloat16)
+        ref = orig_linear(z_ref, q, s, None, None)
+        xq, xs, xsum = cuda_fused_rot_d_512_q16(x, ds[0])
+        out = cuda_quad_dp4a_gemv(xq, xs, xsum, q, s, warps_per_block=8)
+        rel = float((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
+        assert rel < 0.015, (M, s_dt, rel)

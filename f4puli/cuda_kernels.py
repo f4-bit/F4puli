@@ -971,6 +971,216 @@ __global__ void quad_gemv_sm89(
     }
 }
 
+__device__ __forceinline__ int unpack_nib4_to_i8x4(unsigned int u16) {
+    // 4 nibbles in low 16 bits (byte0 lo, byte0 hi, byte1 lo, byte1 hi) -> 4 int8 lanes in int32
+    return (int)((u16 & 0x0fu) | ((u16 & 0xf0u) << 4) | ((u16 & 0x0f00u) << 8) | ((u16 & 0xf000u) << 12));
+}
+
+__global__ void quad_dp4a_gemv_sm89(
+    const signed char* __restrict__ Xq,
+    const float* __restrict__ Xscale,
+    const int* __restrict__ Xsum16,
+    const unsigned char* __restrict__ Q,
+    const unsigned short* __restrict__ Scale,
+    unsigned short* __restrict__ Y,
+    int M,
+    int K,
+    int s_is_fp16
+) {
+    // Zero shared memory! Coalesced uint2 (8 bytes = 16 nibbles) + int4 Xq + 4x PTX dp4a.s32.s32!
+    const int n_warps = blockDim.x >> 5;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * n_warps + warp_id;
+    if (row >= M) return;
+
+    const int n_groups = K >> 4;   // K / 16 (each group = 8 bytes of Q = 1 uint2)
+    const int k_s_stride = K >> 6; // K / 64 (4-bit scales are per 64 weights)
+    const uint2* row_q2 = (const uint2*)(Q + (long long)row * (K >> 1));
+    const unsigned short* row_s = Scale + (long long)row * k_s_stride;
+    const int4* Xq4 = (const int4*)Xq;
+
+    float acc = 0.0f;
+    for (int g = lane; g < n_groups; g += 32) {
+        const uint2 qv = __ldg(row_q2 + g);
+        const int4 x4 = __ldg(Xq4 + g);
+        int dot = 0;
+        dot = dp4a_s32(unpack_nib4_to_i8x4(qv.x & 0xffffu), x4.x, dot);
+        dot = dp4a_s32(unpack_nib4_to_i8x4(qv.x >> 16), x4.y, dot);
+        dot = dp4a_s32(unpack_nib4_to_i8x4(qv.y & 0xffffu), x4.z, dot);
+        dot = dp4a_s32(unpack_nib4_to_i8x4(qv.y >> 16), x4.w, dot);
+
+        const unsigned short s_raw = __ldg(row_s + (g >> 2));
+        const float sc = s_is_fp16 ? fp16_to_f32(s_raw) : bf16_to_f32(s_raw);
+        const float corrected = (float)dot - 7.5f * (float)__ldg(Xsum16 + g);
+        acc += corrected * (__ldg(Xscale + g) * sc);
+    }
+
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        Y[row] = f32_to_bf16(acc);
+    }
+}
+
+__global__ void fused_rot_d_512_q16_2way(
+    const unsigned short* __restrict__ X,
+    const void* __restrict__ D0,
+    const void* __restrict__ D1,
+    signed char* __restrict__ Xq_out,
+    float* __restrict__ Xscale_out,
+    int* __restrict__ Xsum16_out,
+    int K,
+    int d0_fp16,
+    int d1_fp16
+) {
+    const int seg = blockIdx.x;
+    const int way = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int base = seg << 9;
+    const int n_groups = K >> 4;
+    const void* D = (way == 0) ? D0 : D1;
+    const int d_fp16 = (way == 0) ? d0_fp16 : d1_fp16;
+
+    __shared__ float buf[512];
+    const int i0 = tid;
+    const int i1 = tid + 256;
+    float d0, d1;
+    if (d_fp16) {
+        const unsigned short* D16 = (const unsigned short*)D;
+        d0 = fp16_to_f32(__ldg(D16 + base + i0));
+        d1 = fp16_to_f32(__ldg(D16 + base + i1));
+    } else {
+        const float* D32 = (const float*)D;
+        d0 = __ldg(D32 + base + i0);
+        d1 = __ldg(D32 + base + i1);
+    }
+    buf[i0] = bf16_to_f32(__ldg(X + base + i0)) * d0;
+    buf[i1] = bf16_to_f32(__ldg(X + base + i1)) * d1;
+    __syncthreads();
+
+    #pragma unroll
+    for (int step = 1; step < 512; step <<= 1) {
+        const int block = step << 1;
+        const int group = tid / step;
+        const int offset = tid % step;
+        const int a_idx = group * block + offset;
+        const int b_idx = a_idx + step;
+        const float a = buf[a_idx];
+        const float b = buf[b_idx];
+        buf[a_idx] = a + b;
+        buf[b_idx] = a - b;
+        __syncthreads();
+    }
+
+    if (tid < 32) {
+        const float inv_sqrt512 = 0.04419417382415922f;
+        const int g_base = tid << 4;
+        float vals[16];
+        float amax = 1e-6f;
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            float v = buf[g_base + p] * inv_sqrt512;
+            vals[p] = v;
+            float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+        const float scale = amax * (1.0f / 127.0f);
+        const float inv_scale = 127.0f / amax;
+        int sum16 = 0;
+        const int xq_base = way * K + base + g_base;
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            int q = __float2int_rn(vals[p] * inv_scale);
+            q = max(-127, min(127, q));
+            Xq_out[xq_base + p] = (signed char)q;
+            sum16 += q;
+        }
+        const int g_idx = way * n_groups + (seg << 5) + tid;
+        Xscale_out[g_idx] = scale;
+        Xsum16_out[g_idx] = sum16;
+    }
+}
+
+__global__ void fused_rot_d_512_q16_4way(
+    const unsigned short* __restrict__ X,
+    const void* __restrict__ D0,
+    const void* __restrict__ D1,
+    const void* __restrict__ D2,
+    const void* __restrict__ D3,
+    signed char* __restrict__ Xq_out,
+    float* __restrict__ Xscale_out,
+    int* __restrict__ Xsum16_out,
+    int K,
+    int fp16_mask
+) {
+    const int seg = blockIdx.x;
+    const int way = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int base = seg << 9;
+    const int n_groups = K >> 4;
+    const void* D = (way == 0) ? D0 : ((way == 1) ? D1 : ((way == 2) ? D2 : D3));
+    const int d_fp16 = (fp16_mask >> way) & 1;
+
+    __shared__ float buf[512];
+    const int i0 = tid;
+    const int i1 = tid + 256;
+    float d0, d1;
+    if (d_fp16) {
+        const unsigned short* D16 = (const unsigned short*)D;
+        d0 = fp16_to_f32(__ldg(D16 + base + i0));
+        d1 = fp16_to_f32(__ldg(D16 + base + i1));
+    } else {
+        const float* D32 = (const float*)D;
+        d0 = __ldg(D32 + base + i0);
+        d1 = __ldg(D32 + base + i1);
+    }
+    buf[i0] = bf16_to_f32(__ldg(X + base + i0)) * d0;
+    buf[i1] = bf16_to_f32(__ldg(X + base + i1)) * d1;
+    __syncthreads();
+
+    #pragma unroll
+    for (int step = 1; step < 512; step <<= 1) {
+        const int block = step << 1;
+        const int group = tid / step;
+        const int offset = tid % step;
+        const int a_idx = group * block + offset;
+        const int b_idx = a_idx + step;
+        const float a = buf[a_idx];
+        const float b = buf[b_idx];
+        buf[a_idx] = a + b;
+        buf[b_idx] = a - b;
+        __syncthreads();
+    }
+
+    if (tid < 32) {
+        const float inv_sqrt512 = 0.04419417382415922f;
+        const int g_base = tid << 4;
+        float vals[16];
+        float amax = 1e-6f;
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            float v = buf[g_base + p] * inv_sqrt512;
+            vals[p] = v;
+            float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+        const float scale = amax * (1.0f / 127.0f);
+        const float inv_scale = 127.0f / amax;
+        int sum16 = 0;
+        const int xq_base = way * K + base + g_base;
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            int q = __float2int_rn(vals[p] * inv_scale);
+            q = max(-127, min(127, q));
+            Xq_out[xq_base + p] = (signed char)q;
+            sum16 += q;
+        }
+        const int g_idx = way * n_groups + (seg << 5) + tid;
+        Xscale_out[g_idx] = scale;
+        Xsum16_out[g_idx] = sum16;
+    }
+}
+
 __global__ void fused_rot_d_512(
     const unsigned short* __restrict__ X,
     const void* __restrict__ D,
@@ -1074,7 +1284,10 @@ class _CudaKernelModule:
         self.fn_rot_q16 = self._get_fn(b"fused_rot_d_512_q16")
         self.fn_ternary_smallb = self._get_fn(b"ternary_gemm_smallb_sm89")
         self.fn_quad = self._get_fn(b"quad_gemv_sm89")
+        self.fn_quad_dp4a = self._get_fn(b"quad_dp4a_gemv_sm89")
         self.fn_rot = self._get_fn(b"fused_rot_d_512")
+        self.fn_rot_q16_2way = self._get_fn(b"fused_rot_d_512_q16_2way")
+        self.fn_rot_q16_4way = self._get_fn(b"fused_rot_d_512_q16_4way")
 
         exp2_lut = np.exp2((np.arange(256, dtype=np.float32) - 128.0) / 24.0).astype(np.float32)
         gain_lut = np.array([0.62, 0.86, 1.12, 1.48], dtype=np.float32)
@@ -1110,7 +1323,7 @@ class _CudaKernelModule:
         if err != self.driver.CUresult.CUDA_SUCCESS:
             raise RuntimeError(f"cuMemcpyHtoD({name}) failed: {err}")
 
-    def _launch(self, fn, grid_x: int, block_x: int, shared_bytes: int, args: list, stream: int) -> None:
+    def _launch(self, fn, grid_x: int, block_x: int, shared_bytes: int, args: list, stream: int, grid_y: int = 1) -> None:
         n = len(args)
         arr = self._arg_arrays.get(n)
         if arr is None:
@@ -1129,7 +1342,7 @@ class _CudaKernelModule:
                 pi += 1
         (err,) = self.driver.cuLaunchKernel(
             fn,
-            grid_x, 1, 1,
+            grid_x, grid_y, 1,
             block_x, 1, 1,
             shared_bytes,
             stream,
@@ -1464,6 +1677,100 @@ def cuda_quad_gemv(
     assert s.dtype in (torch.float16, torch.bfloat16), f"Unsupported Scale dtype: {s.dtype}"
     mod._launch(mod.fn_quad, grid_x, 128, 0, [x.contiguous(), q, s, y, m, k, s_is_fp16], stream)
     return y
+
+
+def cuda_quad_dp4a_gemv(
+    xq: torch.Tensor,
+    xscale: torch.Tensor,
+    xsum16: torch.Tensor,
+    q: torch.Tensor,
+    s: torch.Tensor,
+    warps_per_block: int = 8,
+    out_shape=None,
+) -> torch.Tensor:
+    m = int(s.size(0))
+    k = int(xq.numel())
+    y = torch.empty(out_shape if out_shape is not None else (1, 1, m), dtype=torch.bfloat16, device=q.device)
+    dev_idx = q.device.index or 0
+    mod = get_module(dev_idx)
+    stream = torch.cuda.current_stream(q.device).cuda_stream
+    s_is_fp16 = 1 if s.dtype == torch.float16 else 0
+    assert s.dtype in (torch.float16, torch.bfloat16), f"Unsupported Scale dtype: {s.dtype}"
+    grid_x = (m + warps_per_block - 1) // warps_per_block
+    mod._launch(
+        mod.fn_quad_dp4a,
+        grid_x,
+        warps_per_block * 32,
+        0,
+        [xq, xscale, xsum16, q, s, y, m, k, s_is_fp16],
+        stream,
+    )
+    return y
+
+
+_Q16_MULTI_SCRATCH: Dict[Tuple[int, int, int], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_multi_q16_scratch(dev_idx: int, n_ways: int, k: int, device: torch.device):
+    key = (dev_idx, n_ways, k)
+    sc = _Q16_MULTI_SCRATCH.get(key)
+    if sc is None:
+        xq = torch.empty((n_ways, k), dtype=torch.int8, device=device)
+        xs = torch.empty((n_ways, k // 16), dtype=torch.float32, device=device)
+        xsum = torch.empty((n_ways, k // 16), dtype=torch.int32, device=device)
+        sc = (xq, xs, xsum)
+        _Q16_MULTI_SCRATCH[key] = sc
+    return sc
+
+
+def cuda_fused_rot_d_512_q16_2way(x: torch.Tensor, d0: torch.Tensor, d1: torch.Tensor):
+    k = int(x.size(-1))
+    assert x.numel() == k and k % 512 == 0
+    dev_idx = x.device.index or 0
+    xq, xs, xsum = _get_multi_q16_scratch(dev_idx, 2, k, x.device)
+    mod = get_module(dev_idx)
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    mod._launch(
+        mod.fn_rot_q16_2way,
+        k // 512,
+        256,
+        0,
+        [x.contiguous(), d0, d1, xq, xs, xsum, k, 1 if d0.dtype == torch.float16 else 0, 1 if d1.dtype == torch.float16 else 0],
+        stream,
+        grid_y=2,
+    )
+    return (xq[0], xs[0], xsum[0]), (xq[1], xs[1], xsum[1])
+
+
+def cuda_fused_rot_d_512_q16_4way(
+    x: torch.Tensor,
+    d0: torch.Tensor,
+    d1: torch.Tensor,
+    d2: torch.Tensor,
+    d3: torch.Tensor,
+):
+    k = int(x.size(-1))
+    assert x.numel() == k and k % 512 == 0
+    dev_idx = x.device.index or 0
+    xq, xs, xsum = _get_multi_q16_scratch(dev_idx, 4, k, x.device)
+    mod = get_module(dev_idx)
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    mask = (
+        (1 if d0.dtype == torch.float16 else 0)
+        | ((1 if d1.dtype == torch.float16 else 0) << 1)
+        | ((1 if d2.dtype == torch.float16 else 0) << 2)
+        | ((1 if d3.dtype == torch.float16 else 0) << 3)
+    )
+    mod._launch(
+        mod.fn_rot_q16_4way,
+        k // 512,
+        256,
+        0,
+        [x.contiguous(), d0, d1, d2, d3, xq, xs, xsum, k, mask],
+        stream,
+        grid_y=4,
+    )
+    return (xq[0], xs[0], xsum[0]), (xq[1], xs[1], xsum[1]), (xq[2], xs[2], xsum[2]), (xq[3], xs[3], xsum[3])
 
 
 def cuda_fused_rot_d_512(x: torch.Tensor, d: torch.Tensor) -> torch.Tensor:

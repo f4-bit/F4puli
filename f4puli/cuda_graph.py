@@ -96,9 +96,44 @@ class DecodeGraphRunner:
         b = self.model.layers[i]
         a = b.self_attn
         h = b.input_layernorm(x)
-        q = a.q_proj(h).view(1, 1, 32, 128).transpose(1, 2)
-        k = a.k_proj(h).view(1, 1, 2, 128).transpose(1, 2)
-        v = a.v_proj(h).view(1, 1, 2, 128)
+
+        # Use fused 4-way FWHT-512+INT8 for (q, k, v, gate) when resident on GPU (saturates all 24 SMs)
+        use_fused = (
+            getattr(a.q_proj, "q2", None) is None
+            and getattr(a.q_proj, "use_dp4a", False)
+            and getattr(a.k_proj, "g", None) is None
+        )
+        if use_fused:
+            from f4puli.cuda_kernels import (
+                cuda_fused_rot_d_512_q16_2way,
+                cuda_fused_rot_d_512_q16_4way,
+                cuda_quad_dp4a_gemv,
+                cuda_ternary_base3_dp4a_gemv,
+            )
+
+            rq, rk, rv, rg = cuda_fused_rot_d_512_q16_4way(
+                h, a.q_proj.d, a.k_proj.d, a.v_proj.d, a.gate_proj.d
+            )
+            q = cuda_ternary_base3_dp4a_gemv(
+                *rq, a.q_proj.q, a.q_proj.s, a.q_proj.g, a.q_proj.r,
+                warps_per_block=8, out_shape=(1, 1, 32, 128),
+            ).transpose(1, 2)
+            k = cuda_quad_dp4a_gemv(
+                *rk, a.k_proj.q, a.k_proj.s, warps_per_block=8, out_shape=(1, 1, 2, 128),
+            ).transpose(1, 2)
+            v = cuda_quad_dp4a_gemv(
+                *rv, a.v_proj.q, a.v_proj.s, warps_per_block=8, out_shape=(1, 1, 2, 128),
+            )
+            gate_out = cuda_ternary_base3_dp4a_gemv(
+                *rg, a.gate_proj.q, a.gate_proj.s, a.gate_proj.g, a.gate_proj.r,
+                warps_per_block=8, out_shape=(1, 1, a.gate_proj.m),
+            )
+        else:
+            q = a.q_proj(h).view(1, 1, 32, 128).transpose(1, 2)
+            k = a.k_proj(h).view(1, 1, 2, 128).transpose(1, 2)
+            v = a.v_proj(h).view(1, 1, 2, 128)
+            gate_out = None
+
         q = a.qk_norm(q) * a.qk_scale_factor
         k = a.qk_norm(k)
         if self.c.layer_rope_theta[i]:
@@ -127,8 +162,24 @@ class DecodeGraphRunner:
             )
 
         y = y.reshape(1, 1, -1)
-        x = x + b.post_attention_layernorm(a.o_proj(y * torch.sigmoid(a.gate_proj(h))))
-        x = x + b.post_feedforward_layernorm(b.mlp(b.pre_feedforward_layernorm(x)))
+        if gate_out is None:
+            gate_out = a.gate_proj(h)
+        x = x + b.post_attention_layernorm(a.o_proj(y * torch.sigmoid(gate_out)))
+        h_ff = b.pre_feedforward_layernorm(x)
+        if use_fused:
+            rfg, rfu = cuda_fused_rot_d_512_q16_2way(h_ff, b.mlp.gate_proj.d, b.mlp.up_proj.d)
+            g_ff = cuda_ternary_base3_dp4a_gemv(
+                *rfg, b.mlp.gate_proj.q, b.mlp.gate_proj.s, b.mlp.gate_proj.g, b.mlp.gate_proj.r,
+                warps_per_block=8, out_shape=(1, 1, b.mlp.gate_proj.m),
+            )
+            u_ff = cuda_ternary_base3_dp4a_gemv(
+                *rfu, b.mlp.up_proj.q, b.mlp.up_proj.s, b.mlp.up_proj.g, b.mlp.up_proj.r,
+                warps_per_block=8, out_shape=(1, 1, b.mlp.up_proj.m),
+            )
+            d_ff = b.mlp.down_proj(b.mlp.act_fn(g_ff) * u_ff)
+        else:
+            d_ff = b.mlp(h_ff)
+        x = x + b.post_feedforward_layernorm(d_ff)
         return x
 
     def _forward_body(self) -> None:
