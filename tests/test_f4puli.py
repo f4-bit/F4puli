@@ -124,7 +124,7 @@ def test_chunked_head_non_divisible_vocab_parity():
 
 # --- GlobalKVCache tests ---
 
-@pytest.mark.parametrize("dtype_mode", ["bf16", "int8", "fp8"])
+@pytest.mark.parametrize("dtype_mode", ["bf16", "int8", "fp8", "int4"])
 def test_global_kv_cache_prefill_decode_and_rewind(dtype_mode):
     _require_cuda()
     torch.manual_seed(7)
@@ -164,7 +164,7 @@ def test_global_kv_cache_prefill_decode_and_rewind(dtype_mode):
     ref3 = _ref_global_attention(q3, k_rew, v_rew, q_start_pos=20, scale=scale)
     rel3 = float((y3.float() - ref3).norm() / ref3.norm())
 
-    tol = 0.02 if dtype_mode == "bf16" else (0.04 if dtype_mode == "int8" else 0.10)
+    tol = 0.02 if dtype_mode == "bf16" else (0.04 if dtype_mode == "int8" else (0.10 if dtype_mode == "fp8" else 0.15))
     assert max(rel1, rel2, rel3) < tol, (dtype_mode, rel1, rel2, rel3)
 
     # Boundary checks
@@ -608,7 +608,7 @@ def test_local_ring_kv_matches_reference_before_and_after_wrap():
     assert torch.allclose(out_sync, out_orig, atol=1e-3, rtol=1e-3)
 
 
-@pytest.mark.parametrize("dtype_mode", ["fp8", "int8"])
+@pytest.mark.parametrize("dtype_mode", ["fp8", "int8", "int4"])
 def test_global_kv_dyn_write_and_attend_cuda_graph(dtype_mode):
     _require_cuda()
     torch.manual_seed(505)

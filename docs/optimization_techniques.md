@@ -28,6 +28,9 @@ Guía técnica de las optimizaciones implementadas y evaluadas en **`LoyalAI/Loy
 | **`base-3 + PTX dp4a` + LUT `uint64` funnel-shift** | `f4puli/cuda_kernels.py` | **`0 B` extra** | **9.2×** vs Triton orig. (`126.9 GB/s`) | **64/64 exacta** |
 | **`2-bit + PTX dp4a`** (ideal para 12–16 GB VRAM) | `f4puli/cuda_kernels.py` | `+1.4 GB` | **13.7×** vs Triton orig. (**`256.6 GB/s`**) | **64/64 exacta** |
 | **Speculative Decoding N-gram (Prompt Lookup)** | `f4puli/speculative.py` | **`0 B` extra** | **`1.85 tok/step`** (`67.7%` acept.) en código | `95/96` (tie-break BF16) |
+| **CUDA Graphs completos y parciales** | `f4puli/cuda_graph.py` | **`0 B` extra** | **`18.45 tok/s` @4K** (`N=0`), **`5.10 tok/s` @256K** (`N=14, fp8`) | **64/64 exacta** |
+| **Ring-Buffer Local KV (`LocalRingKVCache`)** | `f4puli/local_kv.py` | **`0 B` extra** | Cero `torch.cat`/`.clone()` en decode | **64/64 exacta** |
+| **Global KV Cache `int4` grupo-32** | `f4puli/flash_kv.py`, `f4puli/kv_cache.py` | **`−0.79 GB` @256K** (`1.77 → 0.98 GB`) | **`17.84 tok/s` @64K**, **`9.26` @131K**, **`6.44` @256K** | `48/64` vs `fp8` (coherente) |
 
 ---
 
@@ -46,6 +49,12 @@ Guía técnica de las optimizaciones implementadas y evaluadas en **`LoyalAI/Loy
 2. **Self-Speculative Decoding (layer skipping / early exit):** generar un borrador saltando p.ej. 16 capas intermedias y verificar en 1 pasada completa de 52 capas (**100% lossless**, sin cargar un segundo modelo).
 3. **Cabeza draft estilo EAGLE / Medusa o draft model 0.5B–1B:** en GPUs de **12–16 GB VRAM** junto con `--weight-format 2bit` (`256.6 GB/s`), permite cruzar cómodamente **`50+ tok/s` sin perder calidad**.
 
-### D. **Prefix Caching multi-turno y KV cache asimétrico (KIVI)**
+### D. **Prefix Caching multi-turno y compresión/sparsity de KV (`KIVI`, `ShadowKV`, `Quest`, `InfLLM`)**
 - **Prefix Caching:** en chats multi-turno, conservar el prefijo del KV cache de las 13 capas globales (NoPE) evita recalcular el *system prompt* y documentos largos.
-- **KIVI (K por canal / V por token en INT4):** para ir más allá de 256K (512K–1M tokens) en 8 GB VRAM, cuantizar `K` por canal (donde viven los *outliers*) y `V` por token a 4 bits reduce el KV global a la mitad (`1.77 → ~0.9 GB` a 256K) con degradación mínima.
+- **KIVI (asimétrico: K por canal / V por token en INT4):** a diferencia de nuestro `int4` simétrico grupo-32 actual (que ya baja 256K de `1.77 → 0.98 GB`), cuantizar `K` por canal (donde viven los *outliers*) mejora la fidelidad en contextos muy largos (256K–1M tokens).
+- **Sparsity de atención (ShadowKV / Quest / InfLLM):** en `full_attention` de 13 capas globales a 256K–1M tokens, leer solo los bloques top-k más relevantes en decode (o mantener *landmarks* + ventana) reduce drásticamente el ancho de banda y permite mantener el KV completo en RAM/GPU sin perder recuperación de *needle-in-a-haystack*.
+
+### E. **Superar el cuello PCIe en `131K–256K` (`head` + capas offloaded)**
+- **Prefetch asíncrono de `lm_head` (`ChunkedHead`):** superponer la transferencia PCIe del chunk `c+1` de `lm_head.st` con el cómputo del chunk `c` usando `copy_stream` + *double buffering* (`−10–25 ms/token` en `131K` y `256K`).
+- **Offload híbrido de `lm_head` en CPU DDR5 / OpenMP:** para lotes de 1 token con `head_chunk` pequeño, evaluar si el GEMV 4-bit en CPU AVX2/AVX-512 en paralelo con la GPU ahorra tráfico PCIe.
+- **Pool persistente de memoria fijada (*pinned memory pool*):** evitar `pin_memory()` repetido entre recargas y reducir la presión sobre el working set de WSL2/Windows.

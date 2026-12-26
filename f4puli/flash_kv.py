@@ -495,3 +495,396 @@ def flash_kv_attend_decode_dyn(
         out.copy_(res)
         return out
     return res
+
+
+# --- Group-32 INT4 packed global KV cache kernels (72 B/head/tensor) ---
+
+@triton.jit
+def _global_kv_write_int4_dyn(
+    K_in,
+    V_in,
+    K_q,
+    K_s,
+    V_q,
+    V_s,
+    PosPtr,
+    kv_s_l,
+    kv_s_h,
+    s_s_l,
+    s_s_h,
+    s_s_g,
+):
+    """Quantize one token of K/V [1, 1, num_kv_heads, 128] into group-32 INT4 (offset-8, packed uint8)."""
+    pos = tl.load(PosPtr)
+    kv_h = tl.program_id(0)
+    g32 = tl.program_id(1)
+    offs_p = tl.arange(0, 16)  # 16 (even, odd) pairs = 32 elements per group
+    base_in = kv_h * 128 + g32 * 32
+    even_idx = base_in + 2 * offs_p
+    odd_idx = even_idx + 1
+
+    # K
+    ke = tl.load(K_in + even_idx).to(tl.float32)
+    ko = tl.load(K_in + odd_idx).to(tl.float32)
+    k_absmax = tl.maximum(
+        tl.maximum(tl.max(tl.abs(ke), axis=0), tl.max(tl.abs(ko), axis=0)),
+        1e-6,
+    )
+    k_scale = k_absmax / 7.0
+    ke_q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(ke / k_scale) + 8.0, 0.0), 15.0).to(tl.uint8)
+    ko_q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(ko / k_scale) + 8.0, 0.0), 15.0).to(tl.uint8)
+    k_byte = ke_q | (ko_q << 4)
+    tl.store(K_q + pos * kv_s_l + kv_h * kv_s_h + g32 * 16 + offs_p, k_byte)
+    tl.store(K_s + pos * s_s_l + kv_h * s_s_h + g32 * s_s_g, k_scale.to(tl.bfloat16))
+
+    # V
+    ve = tl.load(V_in + even_idx).to(tl.float32)
+    vo = tl.load(V_in + odd_idx).to(tl.float32)
+    v_absmax = tl.maximum(
+        tl.maximum(tl.max(tl.abs(ve), axis=0), tl.max(tl.abs(vo), axis=0)),
+        1e-6,
+    )
+    v_scale = v_absmax / 7.0
+    ve_q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(ve / v_scale) + 8.0, 0.0), 15.0).to(tl.uint8)
+    vo_q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(vo / v_scale) + 8.0, 0.0), 15.0).to(tl.uint8)
+    v_byte = ve_q | (vo_q << 4)
+    tl.store(V_q + pos * kv_s_l + kv_h * kv_s_h + g32 * 16 + offs_p, v_byte)
+    tl.store(V_s + pos * s_s_l + kv_h * s_s_h + g32 * s_s_g, v_scale.to(tl.bfloat16))
+
+
+@triton.jit
+def _flash_kv_decode_splitk_int4_dyn(
+    Q,
+    K,
+    KS,
+    V,
+    VS,
+    OutM,
+    OutL,
+    OutAcc,
+    PosPtr,
+    num_splits,
+    scale,
+    q_s_b,
+    q_s_l,
+    q_s_h,
+    q_s_d,
+    kv_s_b,
+    kv_s_l,
+    kv_s_h,
+    kv_s_d,
+    s_s_b,
+    s_s_l,
+    s_s_h,
+    s_s_g,
+    GROUP: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HALF_DIM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """CUDA-Graph-safe Split-K FlashDecoding for group-32 packed INT4 KV cache."""
+    kv_h = tl.program_id(0)
+    split_id = tl.program_id(1)
+    total_len = tl.load(PosPtr) + 1
+    blocks_total = (total_len + BLOCK_N - 1) // BLOCK_N
+    blocks_per_split = (blocks_total + num_splits - 1) // num_splits
+    split_start = split_id * blocks_per_split * BLOCK_N
+    split_end = tl.minimum(split_start + blocks_per_split * BLOCK_N, total_len)
+
+    offs_g = tl.arange(0, GROUP)
+    offs_hd = tl.arange(0, HALF_DIM)
+    offs_n = tl.arange(0, BLOCK_N)
+    grp_idx = offs_hd // 16
+
+    m = tl.full((GROUP,), -float("inf"), dtype=tl.float32)
+    l = tl.zeros((GROUP,), dtype=tl.float32)
+    acc_e = tl.zeros((GROUP, HALF_DIM), dtype=tl.float32)
+    acc_o = tl.zeros((GROUP, HALF_DIM), dtype=tl.float32)
+
+    if split_start < split_end:
+        q_base = Q + (kv_h * GROUP + offs_g[:, None]) * q_s_h
+        q_even = tl.load(q_base + (2 * offs_hd[None, :]) * q_s_d).to(tl.bfloat16)
+        q_odd = tl.load(q_base + (2 * offs_hd[None, :] + 1) * q_s_d).to(tl.bfloat16)
+
+        for start_n in range(split_start, split_end, BLOCK_N):
+            n_idx = start_n + offs_n
+            n_mask = n_idx < split_end
+
+            k_ptrs = K + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_hd[None, :] * kv_s_d
+            ks_ptrs = KS + n_idx[:, None] * s_s_l + kv_h * s_s_h + grp_idx[None, :] * s_s_g
+            kb = tl.load(k_ptrs, mask=n_mask[:, None], other=0)
+            ks = tl.load(ks_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            k_lo = (((kb & 0x0F).to(tl.float32) - 8.0) * ks).to(tl.bfloat16)
+            k_hi = ((((kb >> 4) & 0x0F).to(tl.float32) - 8.0) * ks).to(tl.bfloat16)
+
+            scores = (tl.dot(q_even, tl.trans(k_lo)).to(tl.float32) + tl.dot(q_odd, tl.trans(k_hi)).to(tl.float32)) * scale
+            scores = tl.where(n_mask[None, :], scores, -float("inf"))
+
+            m_chunk = tl.max(scores, axis=1)
+            m_new = tl.maximum(m, m_chunk)
+            alpha = tl.where(m > -float("inf"), tl.exp(m - m_new), 0.0)
+            p = tl.where(n_mask[None, :], tl.exp(scores - m_new[:, None]), 0.0).to(tl.bfloat16)
+
+            v_ptrs = V + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_hd[None, :] * kv_s_d
+            vs_ptrs = VS + n_idx[:, None] * s_s_l + kv_h * s_s_h + grp_idx[None, :] * s_s_g
+            vb = tl.load(v_ptrs, mask=n_mask[:, None], other=0)
+            vs = tl.load(vs_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            v_lo = (((vb & 0x0F).to(tl.float32) - 8.0) * vs).to(tl.bfloat16)
+            v_hi = ((((vb >> 4) & 0x0F).to(tl.float32) - 8.0) * vs).to(tl.bfloat16)
+
+            l = l * alpha + tl.sum(p.to(tl.float32), axis=1)
+            acc_e = acc_e * alpha[:, None] + tl.dot(p, v_lo).to(tl.float32)
+            acc_o = acc_o * alpha[:, None] + tl.dot(p, v_hi).to(tl.float32)
+            m = m_new
+
+    base_ml = (kv_h * num_splits + split_id) * GROUP + offs_g
+    tl.store(OutM + base_ml, m)
+    tl.store(OutL + base_ml, l)
+    base_acc_e = ((kv_h * num_splits + split_id) * GROUP + offs_g[:, None]) * HEAD_DIM + (2 * offs_hd[None, :])
+    tl.store(OutAcc + base_acc_e, acc_e)
+    tl.store(OutAcc + base_acc_e + 1, acc_o)
+
+
+@triton.jit
+def _flash_kv_prefill_int4(
+    Q,
+    K,
+    KS,
+    V,
+    VS,
+    Out,
+    q_len,
+    total_len,
+    q_start_pos,
+    scale,
+    q_s_b,
+    q_s_l,
+    q_s_h,
+    q_s_d,
+    kv_s_b,
+    kv_s_l,
+    kv_s_h,
+    kv_s_d,
+    s_s_b,
+    s_s_l,
+    s_s_h,
+    s_s_g,
+    o_s_l,
+    o_s_h,
+    o_s_d,
+    GROUP: tl.constexpr,
+    HALF_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    q_h = tl.program_id(0)
+    tile_m = tl.program_id(1)
+    kv_h = q_h // GROUP
+
+    offs_m = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_hd = tl.arange(0, HALF_DIM)
+    grp_idx = offs_hd // 16
+    m_mask = offs_m < q_len
+    q_pos = q_start_pos + offs_m
+
+    q_base = Q + offs_m[:, None] * q_s_l + q_h * q_s_h
+    q_even = tl.load(q_base + (2 * offs_hd[None, :]) * q_s_d, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
+    q_odd = tl.load(q_base + (2 * offs_hd[None, :] + 1) * q_s_d, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
+
+    max_k = tl.minimum(total_len, q_start_pos + tile_m * BLOCK_M + BLOCK_M)
+
+    m = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+    l = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc_e = tl.zeros((BLOCK_M, HALF_DIM), dtype=tl.float32)
+    acc_o = tl.zeros((BLOCK_M, HALF_DIM), dtype=tl.float32)
+
+    for start_n in range(0, max_k, BLOCK_N):
+        n_idx = start_n + offs_n
+        n_mask = n_idx < total_len
+
+        k_ptrs = K + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_hd[None, :] * kv_s_d
+        ks_ptrs = KS + n_idx[:, None] * s_s_l + kv_h * s_s_h + grp_idx[None, :] * s_s_g
+        kb = tl.load(k_ptrs, mask=n_mask[:, None], other=0)
+        ks = tl.load(ks_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        k_lo = (((kb & 0x0F).to(tl.float32) - 8.0) * ks).to(tl.bfloat16)
+        k_hi = ((((kb >> 4) & 0x0F).to(tl.float32) - 8.0) * ks).to(tl.bfloat16)
+
+        scores = (tl.dot(q_even, tl.trans(k_lo)).to(tl.float32) + tl.dot(q_odd, tl.trans(k_hi)).to(tl.float32)) * scale
+        causal_mask = (n_idx[None, :] <= q_pos[:, None]) & n_mask[None, :]
+        scores = tl.where(causal_mask, scores, -float("inf"))
+
+        m_chunk = tl.max(scores, axis=1)
+        m_new = tl.maximum(m, m_chunk)
+        alpha = tl.where(m > -float("inf"), tl.exp(m - m_new), 0.0)
+        p = tl.where(causal_mask, tl.exp(scores - m_new[:, None]), 0.0).to(tl.bfloat16)
+
+        v_ptrs = V + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_hd[None, :] * kv_s_d
+        vs_ptrs = VS + n_idx[:, None] * s_s_l + kv_h * s_s_h + grp_idx[None, :] * s_s_g
+        vb = tl.load(v_ptrs, mask=n_mask[:, None], other=0)
+        vs = tl.load(vs_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        v_lo = (((vb & 0x0F).to(tl.float32) - 8.0) * vs).to(tl.bfloat16)
+        v_hi = ((((vb >> 4) & 0x0F).to(tl.float32) - 8.0) * vs).to(tl.bfloat16)
+
+        l = l * alpha + tl.sum(p.to(tl.float32), axis=1)
+        acc_e = acc_e * alpha[:, None] + tl.dot(p, v_lo).to(tl.float32)
+        acc_o = acc_o * alpha[:, None] + tl.dot(p, v_hi).to(tl.float32)
+        m = m_new
+
+    denom = tl.maximum(l[:, None], 1e-20)
+    out_e = (acc_e / denom).to(tl.bfloat16)
+    out_o = (acc_o / denom).to(tl.bfloat16)
+    o_base = Out + offs_m[:, None] * o_s_l + q_h * o_s_h
+    tl.store(o_base + (2 * offs_hd[None, :]) * o_s_d, out_e, mask=m_mask[:, None])
+    tl.store(o_base + (2 * offs_hd[None, :] + 1) * o_s_d, out_o, mask=m_mask[:, None])
+
+
+def flash_kv_write_decode_int4_dyn(
+    pos_buf: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    k_q: torch.Tensor,
+    k_s: torch.Tensor,
+    v_q: torch.Tensor,
+    v_s: torch.Tensor,
+) -> None:
+    _global_kv_write_int4_dyn[(int(k_q.shape[2]), 4)](
+        k_in,
+        v_in,
+        k_q,
+        k_s,
+        v_q,
+        v_s,
+        pos_buf,
+        k_q.stride(1),
+        k_q.stride(2),
+        k_s.stride(1),
+        k_s.stride(2),
+        k_s.stride(3),
+        num_warps=1,
+    )
+
+
+def flash_kv_attend_decode_int4_dyn(
+    q: torch.Tensor,
+    k_q: torch.Tensor,
+    k_s: torch.Tensor,
+    v_q: torch.Tensor,
+    v_s: torch.Tensor,
+    pos_buf: torch.Tensor,
+    scale: float,
+    num_splits: int = 16,
+    out_m: Optional[torch.Tensor] = None,
+    out_l: Optional[torch.Tensor] = None,
+    out_acc: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    num_q_heads = int(q.shape[2])
+    num_kv_heads = int(k_q.shape[2])
+    head_dim = int(q.shape[3])
+    group = num_q_heads // num_kv_heads
+    if out_m is None:
+        out_m = torch.empty((num_kv_heads, num_splits, group), dtype=torch.float32, device=q.device)
+    if out_l is None:
+        out_l = torch.empty((num_kv_heads, num_splits, group), dtype=torch.float32, device=q.device)
+    if out_acc is None:
+        out_acc = torch.empty((num_kv_heads, num_splits, group, head_dim), dtype=torch.float32, device=q.device)
+
+    _flash_kv_decode_splitk_int4_dyn[(num_kv_heads, num_splits)](
+        q,
+        k_q,
+        k_s,
+        v_q,
+        v_s,
+        out_m,
+        out_l,
+        out_acc,
+        pos_buf,
+        num_splits,
+        scale,
+        *q.stride(),
+        *k_q.stride(),
+        *k_s.stride(),
+        GROUP=group,
+        HEAD_DIM=head_dim,
+        HALF_DIM=head_dim // 2,
+        BLOCK_N=64,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    m_max = out_m.amax(dim=1, keepdim=True)
+    alpha = torch.exp(out_m - m_max)
+    alpha = torch.where(torch.isfinite(out_m), alpha, torch.zeros_like(alpha))
+    l_sum = (out_l * alpha).sum(dim=1).clamp_min(1e-20).unsqueeze(-1)
+    acc_sum = (out_acc * alpha.unsqueeze(-1)).sum(dim=1)
+    res = (acc_sum / l_sum).to(q.dtype).reshape(1, num_q_heads, 1, head_dim).transpose(1, 2).contiguous()
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+def flash_kv_attend_int4(
+    q: torch.Tensor,
+    k_q: torch.Tensor,
+    k_s: torch.Tensor,
+    v_q: torch.Tensor,
+    v_s: torch.Tensor,
+    total_len: int,
+    q_start_pos: int,
+    scale: Optional[float] = None,
+) -> torch.Tensor:
+    q_len = int(q.shape[1])
+    num_q_heads = int(q.shape[2])
+    num_kv_heads = int(k_q.shape[2])
+    head_dim = int(q.shape[3])
+    group = num_q_heads // num_kv_heads
+    if scale is None:
+        scale = 1.0 / math.sqrt(head_dim)
+
+    if q_len == 1:
+        if total_len <= 128:
+            num_splits = 1
+        elif total_len <= 1024:
+            num_splits = 4
+        elif total_len <= 8192:
+            num_splits = 16
+        elif total_len <= 65536:
+            num_splits = 32
+        else:
+            num_splits = 64
+        pos_buf = torch.tensor([total_len - 1], dtype=torch.int32, device=q.device)
+        return flash_kv_attend_decode_int4_dyn(
+            q, k_q, k_s, v_q, v_s, pos_buf=pos_buf, scale=scale, num_splits=num_splits
+        )
+
+    block_m = 32
+    block_n = 64
+    out = torch.empty_like(q)
+    grid = (num_q_heads, triton.cdiv(q_len, block_m))
+    _flash_kv_prefill_int4[grid](
+        q,
+        k_q,
+        k_s,
+        v_q,
+        v_s,
+        out,
+        q_len,
+        total_len,
+        q_start_pos,
+        scale,
+        *q.stride(),
+        *k_q.stride(),
+        *k_s.stride(),
+        out.stride(1),
+        out.stride(2),
+        out.stride(3),
+        GROUP=group,
+        HALF_DIM=head_dim // 2,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        num_warps=4,
+        num_stages=2,
+    )
+    return out

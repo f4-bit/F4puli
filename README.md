@@ -44,10 +44,10 @@ Laboratorio de investigación open source para ejecutar **`LoyalAI/Loyal-Puli-1.
 
 - `README.md`: Contexto, restricciones medidas, hoja de ruta y análisis de alternativas.
 - `docs/audit.md`: Auditoría verificada (`archivo:linea`) del runner y configuración de `LoyalAI/Loyal-Puli-1.5-30B`.
-- `docs/benchmarks.md`: Resultados verificados de paridad, escalado 16K–256K y evolución **M2 → M8 (`2.04 → 18.45 tok/s`, `9.04×`)**.
-- `docs/optimization_techniques.md`: Análisis técnico y hoja de ruta lossless (CUDA Graphs, fusión, Self-Speculative, Prefix Caching, KIVI).
-- `f4puli/` y `run.py`: Runner CUDA optimizado (`--memory-plan`, offloading asíncrono, `ChunkedHead`, `GlobalKVCache` FP8/INT8/BF16, `LocalRingKVCache`, `flash_kv.py`, `cuda_kernels.py`, `cuda_graph.py` y `speculative.py`).
-- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`31/31 PASSED`).
+- `docs/benchmarks.md`: Resultados verificados de paridad, escalado 16K–256K y evolución **M2 → M9 (`2.04 → 18.45 tok/s` @4K, `0.55 → 6.44 tok/s` @256K)**.
+- `docs/optimization_techniques.md`: Análisis técnico y hoja de ruta lossless (CUDA Graphs, fusión, Self-Speculative, Prefix Caching, KIVI, ShadowKV/Quest/InfLLM, async head prefetch).
+- `f4puli/` y `run.py`: Runner CUDA optimizado (`--memory-plan`, offloading asíncrono, `ChunkedHead`, `GlobalKVCache` FP8/INT8/INT4/BF16, `LocalRingKVCache`, `flash_kv.py`, `cuda_kernels.py`, `cuda_graph.py` completo/parcial y `speculative.py`).
+- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`33/33 PASSED`).
 
 ## Uso rápido (WSL2 / Linux CUDA)
 
@@ -61,14 +61,24 @@ python run.py "Answer in one sentence. Why does ice float?" --strength low --max
 # Recomendado en 12–16 GB VRAM (2-bit + PTX dp4a, 256.6 GB/s efectivos, 64/64 paridad exacta)
 python run.py "Answer in one sentence. Why does ice float?" --strength low --max-tokens 128 --offload-layers 0 --no-offload-head --weight-format 2bit --kv-dtype fp8
 
-# Bajo VRAM 256K en 8 GB (N=16, head chunked, 6.295 GB alloc -> 3.64 tok/s decode)
-python run.py "Answer in one sentence. Why does ice float?" --strength low --max-tokens 128 --max-context 262144 --offload-layers 16 --head-chunk-size 16384 --kv-dtype fp8
+# 64K completo en 8 GB VRAM (N=0, head=GPU, KV int4 -> 17.84 tok/s decode, 6.99 GB alloc)
+python run.py --benchmark-context 65536 --offload-layers 0 --no-offload-head --kv-dtype int4 --cuda-graph
+
+# 256K en 8 GB VRAM (N=8, head chunked, KV int4 -> 6.44 tok/s decode, 6.38 GB alloc)
+python run.py "Answer in one sentence. Why does ice float?" --strength low --max-tokens 128 --max-context 262144 --offload-layers 8 --head-chunk-size 16384 --kv-dtype int4 --no-recover
+
+# 256K alta fidelidad en 8 GB VRAM (N=14, head chunked, KV fp8 -> 5.10 tok/s decode, 6.52 GB alloc)
+python run.py "Answer in one sentence. Why does ice float?" --strength low --max-tokens 128 --max-context 262144 --offload-layers 14 --head-chunk-size 16384 --kv-dtype fp8 --no-recover
 ```
 
 ## Hallazgos destacados (`docs/benchmarks.md`)
 
 - **Máxima velocidad en 8 GB VRAM (`M8`, CUDA Graphs + `base-3 + dp4a` + Ring-Buffer Local KV):** **`6.77–6.84 GB` alloc**, **`1.54 GB` RSS**, **`174–178 tok/s` encode**, **`18.45 tok/s` decode (`4K`) / `18.33 tok/s` (`16K`)** (**`9.04×`** vs M2 `2.04 tok/s`), **`64/64` paridad exacta**.
-- **Contexto 256K en 8 GB (`base-3 + dp4a`, `N=14/16`):** **`6.30–6.52 GB` alloc**, **`121–125 tok/s` encode**, **`3.64–3.78 tok/s` decode** (**6.87×** vs M2 `0.55 tok/s`).
+- **Contexto largo en 8 GB (`M9`, CUDA Graphs parciales + KV `int4` grupo-32):**
+  - **`64K` (`N=0, head=GPU, int4`):** **`6.987 GB` alloc**, **`126.6 tok/s` encode**, **`17.84 tok/s` decode**.
+  - **`131K` (`N=0, head_chunk=16K, int4`):** **`6.557 GB` alloc**, **`128.2 tok/s` encode**, **`9.26 tok/s` decode**.
+  - **`256K` (`N=8, head_chunk=16K, int4`):** **`6.377 GB` alloc**, **`92.3 tok/s` encode**, **`6.44 tok/s` decode** (**`11.7×`** vs M2 `0.55 tok/s`, **`−1.17 GB`**).
+  - **`256K` (`N=14, head_chunk=16K, fp8`):** **`6.520 GB` alloc**, **`119.0 tok/s` encode**, **`5.10 tok/s` decode** (**`+35%`** vs M7 `3.78 tok/s`, `64/64` paridad exacta).
 - **`base-3 + dp4a` (`0 B` extra VRAM):** `s_b3[256]` `uint64_t` funnel-shift LUT en SRAM lleva `mlp.gate_proj` a **`0.234 ms` (`126.9 GB/s`, `9.2×` vs Triton orig.)**.
 - **`2-bit + dp4a` (12–16 GB VRAM):** `mlp.down_proj` alcanza **`0.142 ms` (`256.6 GB/s`, `100%` BW GDDR6, `11.0×` vs Triton orig.)** con **`64/64` paridad exacta**.
 

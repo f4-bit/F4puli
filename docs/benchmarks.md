@@ -254,3 +254,28 @@ Se eliminaron los **`~82.5 ms/token`** de overhead de lanzamiento Python/PyTorch
 | **M4** | CUDA C++/NVRTC `ternary_gemv` + `fused_rot_d_512` | `6.36` | `3.12×` |
 | **M7** | `base-3 + PTX dp4a` + `s_b3` `uint64` LUT (`0 B` extra) | `7.69` (`7.90` @4K) | `3.77×` |
 | **M8** | **CUDA Graphs + Ring-Buffer Local KV + zero-alloc** | **`18.33` (`18.45` @4K)** | **`8.99×` (`9.04×`)** |
+
+---
+
+## 11. Milestone 9 — **CUDA Graphs parciales + KV Cache `int4` grupo-32 (`64K–256K` acelerados!)**
+
+Para extender los beneficios de CUDA Graphs más allá de `N=0` (`4K–16K`) y reducir tanto el *overhead* de CPU como el tamaño del KV cache global a **64K, 131K y 256K tokens**:
+- **`f4puli/flash_kv.py` + `f4puli/kv_cache.py`:** nuevo modo **`--kv-dtype int4`** (grupo-32, offset `+8`, pares `(even, odd)` empaquetados en `uint8`, `72 B/head` → **`~0.98 GB` @256K** vs `1.77 GB` en `fp8`, **`−0.79 GB` de ahorro**). Incluye kernels Triton `_global_kv_write_int4_dyn`, `_flash_kv_decode_splitk_int4_dyn` (carga `q_even`/`q_odd` por separado fuera del bucle para cero *interleave*) y `_flash_kv_prefill_int4`.
+- **`f4puli/cuda_graph.py`:** `DecodeGraphRunner` ahora soporta **CUDA Graphs parciales** (`offload_layers > 0` y/o `ChunkedHead`): captura `rotary_emb` + prefijo residente `0..resident_end-1` en 1 grafo y ejecuta la cola `resident_end..51` vía `LayerStreamer` usando `LocalRingKVCache` + `GlobalKVCache` dinámicos (cero `torch.cat`/`.clone()`).
+- **`f4puli/memory_plan.py` + `f4puli/runner.py`:** añadido soporte para `--kv-dtype int4` y habilitado `--cuda-graph` para cualquier `N >= 0`.
+- **Tests GPU:** `pytest tests/test_f4puli.py -v` -> **33/33 PASSED** (`12.09s`).
+
+### Paridad greedy real (`64` tokens, prompt corto)
+- **Partial CUDA Graph (`N=8`, `head_chunk=16K`, `fp8`, `--cuda-graph`):** **`64/64` tokens idénticos** al grafo completo (`N=0`, `fp8`). Pico: **`5.332 GB` alloc / `5.488 GB` res.**, `3,809.7 MiB` RSS.
+- **KV `int4` grupo-32 (`N=0`, `head=GPU`, `--cuda-graph`):** **`48/64` tokens idénticos** frente a `fp8` (primer desempate en posición 48; texto coherente en ambos casos).
+
+### Benchmarks reales `64K → 256K` en 8 GB VRAM (`base-3 + dp4a`, `--cuda-graph`, 512 prefill / 32 decode)
+
+| Contexto | Perfil | VRAM Pico (`alloc` / `res.`) | `RSS` (MiB) | **Prefill (`tok/s`)** | **Decode (`tok/s`)** | Speedup vs M2 @256K |
+|---:|---|---:|---:|---:|---:|---:|
+| **64K (`65,536`)** | `N=0, head=GPU, int4` | **`6.987 / 7.174 GB`** | **`1,625.6`** | **126.61** | **`17.84`** (`56.1 ms/tok`) | **13.3×** vs M2 @64K |
+| **131K (`131,072`)** | `N=0, head_chunk=16K, int4` | **`6.557 / 6.803 GB`** | **`2,673.5`** | **128.21** | **`9.26`** (`108.0 ms/tok`) | **9.96×** vs M2 @131K |
+| **256K (`262,144`)** | `N=8, head_chunk=16K, int4` | **`6.377 / 6.631 GB`** | **`3,737.9`** | **92.32** | **`6.44`** (`155.3 ms/tok`) | **11.7×** (y **−1.17 GB**) |
+| **256K (`262,144`)** | `N=14, head_chunk=16K, fp8` | **`6.520 / 6.763 GB`** | **`4,488.6`** | **119.04** | **`5.10`** (`196.1 ms/tok`) | **9.27×** (`+35%` vs M7 `3.78`) |
+
+- **Hallazgo clave:** en `256K` con `fp8` (`N=14`), el CUDA Graph parcial sube el decode de `3.78 → 5.10 tok/s` (**`+35%`**) con la misma VRAM exacta (`6.520 GB`), rozando el límite físico de transferencia PCIe Gen4 x8 (`~5.3 tok/s`). Con **`--kv-dtype int4`**, `N` baja de `14` a **`8`**, subiendo **`256K` a `6.44 tok/s`**, dejando **`131K` en `N=0` (`9.26 tok/s`)** y metiendo **`64K` completo en GPU (`N=0, head=GPU` → `17.84 tok/s`)**.

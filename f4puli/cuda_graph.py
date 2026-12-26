@@ -1,7 +1,8 @@
-"""Static CUDA Graph capture & replay for 1-token decode (all 52 layers + norm + head + argmax).
+"""Static CUDA Graph capture & replay for 1-token decode (full or partial resident prefix).
 
-Eliminates ~82 ms/token of Python/PyTorch/ctypes launch overhead when all layers and lm_head
-are resident in VRAM (offload_layers == 0 and not offload_head).
+Eliminates Python/PyTorch/ctypes launch overhead for all resident layers. When offload_layers > 0
+or lm_head is chunked, captures rotary_emb + layers 0..resident_end-1 in a CUDA Graph and replays
+the offloaded tail layers via LayerStreamer using static ring buffers and dynamic global KV.
 """
 
 from __future__ import annotations
@@ -12,10 +13,11 @@ import torch
 
 from f4puli.kv_cache import GlobalKVCache
 from f4puli.local_kv import LocalRingKVCache
+from f4puli.offload import ChunkedHead
 
 
 class DecodeGraphRunner:
-    """Capture and replay the entire 52-layer single-token decode step inside one CUDA Graph."""
+    """Capture and replay the full 52-layer or resident prefix decode step inside one CUDA Graph."""
 
     def __init__(self, stream, device: str = "cuda"):
         self.stream = stream
@@ -26,6 +28,15 @@ class DecodeGraphRunner:
         self._apply_rope = stream.mods["apply_rotary_pos_emb"]
 
         num_layers = len(self.model.layers)
+        offloaded = stream.streamer.offloaded_indices
+        if offloaded:
+            self.resident_end = min(offloaded)
+            if set(offloaded) != set(range(self.resident_end, num_layers)):
+                raise ValueError("Partial CUDA Graph expects contiguous tail offloaded layers")
+        else:
+            self.resident_end = num_layers
+        self.full_graph = (self.resident_end == num_layers) and not isinstance(self.head, ChunkedHead)
+
         # Choose static split count matching max context
         if stream.end <= 8192:
             self.num_splits = 16
@@ -64,6 +75,9 @@ class DecodeGraphRunner:
 
         # Static IO buffers and scratch tensors
         self.static_x = torch.empty((1, 1, self.c.hidden_size), dtype=torch.bfloat16, device=device)
+        self.static_mid_x = torch.empty((1, 1, self.c.hidden_size), dtype=torch.bfloat16, device=device)
+        self.static_cos = torch.empty((1, 1, self.c.head_dim), dtype=torch.bfloat16, device=device)
+        self.static_sin = torch.empty((1, 1, self.c.head_dim), dtype=torch.bfloat16, device=device)
         self.static_pos = torch.zeros((1,), dtype=torch.int32, device=device)
         self.static_pos_2d = self.static_pos.view(1, 1)
         self.static_next_tok = torch.empty((1,), dtype=torch.int64, device=device)
@@ -78,56 +92,65 @@ class DecodeGraphRunner:
         self._captured_at = stream.at
         self._capture()
 
+    def _run_layer(self, i: int, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        b = self.model.layers[i]
+        a = b.self_attn
+        h = b.input_layernorm(x)
+        q = a.q_proj(h).view(1, 1, 32, 128).transpose(1, 2)
+        k = a.k_proj(h).view(1, 1, 2, 128).transpose(1, 2)
+        v = a.v_proj(h).view(1, 1, 2, 128)
+        q = a.qk_norm(q) * a.qk_scale_factor
+        k = a.qk_norm(k)
+        if self.c.layer_rope_theta[i]:
+            q, k = self._apply_rope(q, k, cos, sin)
+        k = k.transpose(1, 2).contiguous()
+        q = q.transpose(1, 2).contiguous()
+
+        if self.c.layer_types[i] == "sliding_attention":
+            rc = self.ring_caches[i]
+            assert rc is not None
+            rc.write_decode_dyn(self.static_pos, k, v)
+            y = rc.attend_decode_dyn(q, self.static_pos, scale=a.scaling, out=self._attn_out)
+        else:
+            gc = self.stream.global_cache[i]
+            assert gc is not None
+            gc.update_decode_dyn(self.static_pos, k, v)
+            y = gc.attend_decode_dyn(
+                q,
+                self.static_pos,
+                scale=a.scaling,
+                num_splits=self.num_splits,
+                out_m=self._split_m,
+                out_l=self._split_l,
+                out_acc=self._split_acc,
+                out=self._attn_out,
+            )
+
+        y = y.reshape(1, 1, -1)
+        x = x + b.post_attention_layernorm(a.o_proj(y * torch.sigmoid(a.gate_proj(h))))
+        x = x + b.post_feedforward_layernorm(b.mlp(b.pre_feedforward_layernorm(x)))
+        return x
+
     def _forward_body(self) -> None:
         m = self.model
         x = self.static_x
         cos, sin = m.rotary_emb(x, self.static_pos_2d)
 
-        for i, b in enumerate(m.layers):
-            a = b.self_attn
-            h = b.input_layernorm(x)
-            q = a.q_proj(h).view(1, 1, 32, 128).transpose(1, 2)
-            k = a.k_proj(h).view(1, 1, 2, 128).transpose(1, 2)
-            v = a.v_proj(h).view(1, 1, 2, 128)
-            q = a.qk_norm(q) * a.qk_scale_factor
-            k = a.qk_norm(k)
-            if self.c.layer_rope_theta[i]:
-                q, k = self._apply_rope(q, k, cos, sin)
-            k = k.transpose(1, 2).contiguous()
-            q = q.transpose(1, 2).contiguous()
+        for i in range(self.resident_end):
+            x = self._run_layer(i, x, cos, sin)
 
-            if self.c.layer_types[i] == "sliding_attention":
-                rc = self.ring_caches[i]
-                assert rc is not None
-                rc.write_decode_dyn(self.static_pos, k, v)
-                y = rc.attend_decode_dyn(q, self.static_pos, scale=a.scaling, out=self._attn_out)
-            else:
-                gc = self.stream.global_cache[i]
-                assert gc is not None
-                gc.update_decode_dyn(self.static_pos, k, v)
-                y = gc.attend_decode_dyn(
-                    q,
-                    self.static_pos,
-                    scale=a.scaling,
-                    num_splits=self.num_splits,
-                    out_m=self._split_m,
-                    out_l=self._split_l,
-                    out_acc=self._split_acc,
-                    out=self._attn_out,
-                )
-
-            y = y.reshape(1, 1, -1)
-            x = x + b.post_attention_layernorm(a.o_proj(y * torch.sigmoid(a.gate_proj(h))))
-            x = x + b.post_feedforward_layernorm(b.mlp(b.pre_feedforward_layernorm(x)))
-
-        h_out = m.norm(x)
-        logits = self.head(h_out)[0, 0]
-        self.static_next_tok.copy_(logits.argmax().view(1))
+        if self.full_graph:
+            h_out = m.norm(x)
+            logits = self.head(h_out)[0, 0]
+            self.static_next_tok.copy_(logits.argmax().view(1))
+        else:
+            self.static_mid_x.copy_(x)
+            self.static_cos.copy_(cos)
+            self.static_sin.copy_(sin)
 
     @torch.inference_mode()
     def _capture(self) -> None:
         # Warmup on a side stream so Triton/NVRTC compile cleanly before graph capture
-        # Use a safe dummy pos=0? Wait: warmup writes into KV at pos=self._captured_at (which will be overwritten on real step!).
         self.static_pos.fill_(self._captured_at)
         self.static_x.zero_()
         side = torch.cuda.Stream(device=self.device)
@@ -149,5 +172,20 @@ class DecodeGraphRunner:
         self.static_x.copy_(emb)
         self.static_pos.fill_(pos)
         self.graph.replay()
+        if self.full_graph:
+            self.stream.at = pos + 1
+            return int(self.static_next_tok.item())
+
+        # Execute offloaded tail layers outside CUDA graph with async double-buffering
+        x = self.static_mid_x
+        cos = self.static_cos
+        sin = self.static_sin
+        num_layers = len(self.model.layers)
+        for i in range(self.resident_end, num_layers):
+            next_i = i + 1 if i + 1 < num_layers else None
+            with self.stream.streamer.use(i, next_i):
+                x = self._run_layer(i, x, cos, sin)
+        h_out = self.model.norm(x)
+        tok = int(self.head(h_out)[0, 0].argmax())
         self.stream.at = pos + 1
-        return int(self.static_next_tok.item())
+        return tok

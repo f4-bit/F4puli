@@ -529,7 +529,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-offload-head", dest="offload_head", action="store_false")
     ap.add_argument("--head-chunk-size", type=int, default=32768)
     ap.add_argument("--offload-layers", type=int, default=8)
-    ap.add_argument("--kv-dtype", choices=["bf16", "int8", "fp8"], default="fp8")
+    ap.add_argument("--kv-dtype", choices=["bf16", "int8", "fp8", "int4"], default="fp8")
     ap.add_argument("--kv-chunk-size", type=int, default=4096)
     ap.add_argument("--no-pin-memory", action="store_true")
     ap.add_argument("--fast-kernels", dest="fast_kernels", action="store_true", default=True)
@@ -625,13 +625,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         h = stream._step(syn_ids)
         torch.cuda.synchronize()
         prefill_s = time.perf_counter() - tp
-        # Real decode loop (use static CUDA Graph when all layers & head are resident on GPU)
+        # Real decode loop (use full or partial static CUDA Graph)
         use_graph = (
             a.cuda_graph
             and a.fast_kernels
-            and a.offload_layers == 0
-            and not a.offload_head
-            and a.kv_dtype in ("fp8", "int8")
+            and a.kv_dtype in ("fp8", "int8", "int4")
             and a.weight_format == "base3"
         )
         if use_graph:
@@ -717,9 +715,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             a.cuda_graph
             and a.no_recover
             and a.fast_kernels
-            and a.offload_layers == 0
-            and not a.offload_head
-            and a.kv_dtype in ("fp8", "int8")
+            and a.kv_dtype in ("fp8", "int8", "int4")
             and a.weight_format == "base3"
         )
         if use_graph_gen:
