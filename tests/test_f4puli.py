@@ -557,3 +557,97 @@ def test_cuda_base3_dp4a_gemv_parity():
         out = cuda_ternary_base3_dp4a_gemv(xq, xs, xsum, q, s, g, r, warps_per_block=8)
         rel = float((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
         assert rel < 0.015, (M, K, rel)
+
+
+# --- LocalRingKVCache & CUDA Graph dynamic KV tests ---
+
+def test_local_ring_kv_matches_reference_before_and_after_wrap():
+    _require_cuda()
+    from f4puli.local_kv import LocalRingKVCache
+
+    torch.manual_seed(404)
+    window = 64  # small window to exercise wrap-around cleanly
+    scale = 1.0 / (128 ** 0.5)
+    rc = LocalRingKVCache(window=window, num_kv_heads=2, head_dim=128, device=DEVICE)
+
+    hist_k, hist_v = [], []
+    pos_buf = torch.zeros((1,), dtype=torch.int32, device=DEVICE)
+
+    for pos in range(window + 25):
+        k = torch.randn((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        v = torch.randn((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        hist_k.append(k)
+        hist_v.append(v)
+        pos_buf.fill_(pos)
+        rc.write_decode_dyn(pos_buf, k, v)
+
+        if pos in (0, 5, window - 1, window, window + 24):
+            q = torch.randn((1, 1, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+            out = rc.attend_decode_dyn(q, pos_buf, scale=scale)
+            k_cat = torch.cat(hist_k[-window:], dim=1)
+            v_cat = torch.cat(hist_v[-window:], dim=1)
+            ref = F.scaled_dot_product_attention(
+                q.transpose(1, 2).float(),
+                k_cat.transpose(1, 2).float(),
+                v_cat.transpose(1, 2).float(),
+                enable_gqa=True,
+                scale=scale,
+            ).transpose(1, 2)
+            rel = float((out.float() - ref).norm() / ref.norm().clamp_min(1e-6))
+            assert rel < 0.015, (pos, rel)
+
+    # Regression REG-002: sync_from_linear must mutate k_buf/v_buf in-place (not copy of advanced index)
+    rc2 = LocalRingKVCache(window=window, num_kv_heads=2, head_dim=128, device=DEVICE)
+    k_lin = torch.cat(hist_k[-window:], dim=1)
+    v_lin = torch.cat(hist_v[-window:], dim=1)
+    rc2.sync_from_linear(k_lin, v_lin, next_pos=window + 25)
+    pos_buf.fill_(window + 24)
+    q_chk = torch.randn((1, 1, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    out_orig = rc.attend_decode_dyn(q_chk, pos_buf, scale=scale)
+    out_sync = rc2.attend_decode_dyn(q_chk, pos_buf, scale=scale)
+    assert torch.allclose(out_sync, out_orig, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("dtype_mode", ["fp8", "int8"])
+def test_global_kv_dyn_write_and_attend_cuda_graph(dtype_mode):
+    _require_cuda()
+    torch.manual_seed(505)
+    limit = 128
+    scale = 1.0 / (128 ** 0.5)
+    gc = GlobalKVCache(limit=limit, dtype_mode=dtype_mode, device=DEVICE, use_triton=True)
+    gc.fill_synthetic(10, seed=1)
+
+    q_buf = torch.randn((1, 1, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    k_buf = torch.randn((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    v_buf = torch.randn((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    pos_buf = torch.tensor([10], dtype=torch.int32, device=DEVICE)
+    out_buf = torch.empty_like(q_buf)
+    om = torch.empty((2, 4, 16), dtype=torch.float32, device=DEVICE)
+    ol = torch.empty((2, 4, 16), dtype=torch.float32, device=DEVICE)
+    oa = torch.empty((2, 4, 16, 128), dtype=torch.float32, device=DEVICE)
+
+    # Warmup on side stream
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        gc.update_decode_dyn(pos_buf, k_buf, v_buf)
+        gc.attend_decode_dyn(q_buf, pos_buf, scale=scale, num_splits=4, out_m=om, out_l=ol, out_acc=oa, out=out_buf)
+    torch.cuda.current_stream().wait_stream(side)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gc.update_decode_dyn(pos_buf, k_buf, v_buf)
+        gc.attend_decode_dyn(q_buf, pos_buf, scale=scale, num_splits=4, out_m=om, out_l=ol, out_acc=oa, out=out_buf)
+
+    for pos in (10, 11, 12):
+        kn = torch.randn((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        vn = torch.randn((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        qn = torch.randn((1, 1, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        k_buf.copy_(kn)
+        v_buf.copy_(vn)
+        q_buf.copy_(qn)
+        pos_buf.fill_(pos)
+        graph.replay()
+        ref = gc.attend(qn, total_len=pos + 1, q_start_pos=pos, scale=scale)
+        rel = float((out_buf.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
+        assert rel < 0.015, (dtype_mode, pos, rel)

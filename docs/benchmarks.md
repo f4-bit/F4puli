@@ -220,3 +220,37 @@ Prompt real de repetición de código Python (`205` tokens entrada, `96` tokens 
 | **Speculative N-gram (`N=0`, `head=GPU`, `k=5`)** | **`6.666 / 6.770 GB`** | — | **6.31** (incl. prefill) | `1.85 tok/step` (`67.7%` acept.) |
 
 - **Siguiente gran salto en 8 GB VRAM (ver `docs/optimization_techniques.md`):** solo `~44.1 ms` de los `126.6 ms/token` (`7.90 tok/s`) son cómputo ternario; **`~82.5 ms` (65%)** son overhead de lanzamiento Python/PyTorch/ctypes. **CUDA Graphs** + fusión de norma/rotación apuntan directamente a **`~14–18 tok/s`** sin añadir VRAM.
+
+---
+
+## 10. Milestone 8 — **CUDA Graphs + Ring-Buffer Local KV (`18.45 tok/s`, `9.04×` vs M2!)**
+
+Se eliminaron los **`~82.5 ms/token`** de overhead de lanzamiento Python/PyTorch/ctypes y copias de caché local mediante:
+- **`f4puli/local_kv.py`**: ring buffer estático BF16 `(1, 2047, 2, 128)` por capa local con escritura y atención GQA 16:1 en Triton leyendo `pos_buf[0]` desde GPU (100% capturable en CUDA Graph, cero `torch.cat`/`.clone()`).
+- **`f4puli/flash_kv.py` + `f4puli/kv_cache.py`**: `_global_kv_write_q_dyn` (cuantización in-place FP8/INT8 en GPU) y `_flash_kv_decode_splitk_dyn` leyendo `pos_buf[0]` con `num_splits` fijo.
+- **`f4puli/cuda_kernels.py`**: scratchbuffers reutilizables para `(xq, xscale, xsum16)` (elimina 936 `torch.empty`/token).
+- **`f4puli/cuda_graph.py`**: `DecodeGraphRunner` captura las **52 capas + `norm` + `lm_head` + `argmax`** en **1 solo `torch.cuda.CUDAGraph`** (`--cuda-graph`, activo por defecto en `N=0, head=GPU`).
+- **Regresión corregida (`REG-002`):** `LocalRingKVCache.sync_from_linear` corregido de `.copy_()` sobre indexación avanzada a asignación directa `self.k_buf[:, slots] = ...`.
+- **Tests GPU:** `pytest tests/test_f4puli.py -q` -> **31/31 PASSED** (`7.97s`).
+
+### Paridad greedy real (`N=0`, `head=GPU`, `fp8`, 64 tokens: `--cuda-graph` vs `--no-cuda-graph`)
+- **64/64 tokens idénticos** al baseline sin offload (`bf16`) y a `--no-cuda-graph`.
+- Tiempo total (incl. prefill 162 tokens): `10.22s (6.26 tok/s)` → **`6.74s (9.49 tok/s)`**.
+- **RSS del proceso:** `2,685.7 MiB` → **`1,656.7 MiB`** (`−1.03 GB` de RAM).
+
+### Benchmarks reales con CUDA Graphs en 8 GB VRAM (`base-3 + dp4a`, `fp8`, 64 decode tokens reales)
+
+| Contexto | VRAM Pico (`alloc` / `res.`) | `RSS` (MiB) | **Encode (`tok/s`)** | **Decode (`tok/s`)** | Speedup vs M2 |
+|---:|---:|---:|---:|---:|---:|
+| **4K (`4,096`)** | **`6.766 / 6.914 GB`** | **`1,538.7`** | **178.19** | **18.45** (`54.2 ms/tok`) | **9.04×** |
+| **16K (`16,384`)** | **`6.835 / 7.040 GB`** | **`1,538.5`** | **174.37** | **18.33** (`54.6 ms/tok`) | **8.99×** |
+
+### Evolución completa del laboratorio (`N=0`, `16K`, `fp8`, RTX 4060 Laptop 8 GB)
+
+| Milestone | Técnica principal | Decode (`tok/s`) | Speedup |
+|---|---|---:|---:|
+| **M2** | Offloading + chunked `head` + KV `fp8` PyTorch | `2.04` | `1.00×` |
+| **M3** | FlashDecoding FP8 (`143.6×`) + prefill chunked | `2.93` | `1.44×` |
+| **M4** | CUDA C++/NVRTC `ternary_gemv` + `fused_rot_d_512` | `6.36` | `3.12×` |
+| **M7** | `base-3 + PTX dp4a` + `s_b3` `uint64` LUT (`0 B` extra) | `7.69` (`7.90` @4K) | `3.77×` |
+| **M8** | **CUDA Graphs + Ring-Buffer Local KV + zero-alloc** | **`18.33` (`18.45` @4K)** | **`8.99×` (`9.04×`)** |

@@ -223,3 +223,42 @@ class GlobalKVCache:
 
         out = (acc / l.clamp_min(1e-20)).to(q.dtype)
         return out.reshape(1, num_q_heads, q_len, self.head_dim).transpose(1, 2).contiguous()
+
+    def update_decode_dyn(self, pos_buf: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:
+        """CUDA-Graph-safe single-token quantized write using 1-element GPU int32 pos_buf."""
+        if self.dtype_mode not in ("fp8", "int8"):
+            raise ValueError("update_decode_dyn requires fp8 or int8 kv cache")
+        from f4puli.flash_kv import flash_kv_write_decode_dyn
+
+        flash_kv_write_decode_dyn(pos_buf, k, v, self.k, self.k_scale, self.v, self.v_scale)
+
+    def attend_decode_dyn(
+        self,
+        q: torch.Tensor,
+        pos_buf: torch.Tensor,
+        scale: float,
+        num_splits: int = 16,
+        out_m: Optional[torch.Tensor] = None,
+        out_l: Optional[torch.Tensor] = None,
+        out_acc: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """CUDA-Graph-safe single-token FlashDecoding using 1-element GPU int32 pos_buf."""
+        if self.dtype_mode not in ("fp8", "int8"):
+            raise ValueError("attend_decode_dyn requires fp8 or int8 kv cache")
+        from f4puli.flash_kv import flash_kv_attend_decode_dyn
+
+        return flash_kv_attend_decode_dyn(
+            q,
+            self.k,
+            self.k_scale,
+            self.v,
+            self.v_scale,
+            pos_buf=pos_buf,
+            scale=scale,
+            num_splits=num_splits,
+            out_m=out_m,
+            out_l=out_l,
+            out_acc=out_acc,
+            out=out,
+        )

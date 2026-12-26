@@ -537,6 +537,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--weight-format", choices=["base3", "2bit"], default="base3")
     ap.add_argument("--dp4a", dest="use_dp4a", action="store_true", default=True)
     ap.add_argument("--no-dp4a", dest="use_dp4a", action="store_false")
+    ap.add_argument("--cuda-graph", dest="cuda_graph", action="store_true", default=True)
+    ap.add_argument("--no-cuda-graph", dest="cuda_graph", action="store_false")
     ap.add_argument("--speculative", choices=["none", "ngram"], default="none")
     ap.add_argument("--draft-k", type=int, default=5)
     ap.add_argument("--ngram-max", type=int, default=4)
@@ -623,14 +625,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         h = stream._step(syn_ids)
         torch.cuda.synchronize()
         prefill_s = time.perf_counter() - tp
-        # Real decode loop
-        td = time.perf_counter()
-        tok = int(head(h)[0, 0].argmax())
-        for j in range(1, n_decode):
-            h = stream._step(torch.tensor([[tok]], dtype=torch.long, device="cuda"))
+        # Real decode loop (use static CUDA Graph when all layers & head are resident on GPU)
+        use_graph = (
+            a.cuda_graph
+            and a.fast_kernels
+            and a.offload_layers == 0
+            and not a.offload_head
+            and a.kv_dtype in ("fp8", "int8")
+            and a.weight_format == "base3"
+        )
+        if use_graph:
+            from f4puli.cuda_graph import DecodeGraphRunner
+
             tok = int(head(h)[0, 0].argmax())
-        torch.cuda.synchronize()
-        decode_s = time.perf_counter() - td
+            graph_runner = DecodeGraphRunner(stream, device="cuda")
+            torch.cuda.synchronize()
+            td = time.perf_counter()
+            for j in range(1, n_decode):
+                tok = graph_runner.step(tok, stream.at)
+            torch.cuda.synchronize()
+            decode_s = time.perf_counter() - td
+        else:
+            td = time.perf_counter()
+            tok = int(head(h)[0, 0].argmax())
+            for j in range(1, n_decode):
+                h = stream._step(torch.tensor([[tok]], dtype=torch.long, device="cuda"))
+                tok = int(head(h)[0, 0].argmax())
+            torch.cuda.synchronize()
+            decode_s = time.perf_counter() - td
         result = {
             "context_tokens": total_ctx,
             "synthetic_fill_tokens": fill_len,
@@ -643,6 +665,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "head_chunk_size": a.head_chunk_size,
             "fast_kernels": a.fast_kernels,
             "weight_format": a.weight_format,
+            "cuda_graph": use_graph,
             "prefill_tok_s": round(n_prefill / max(prefill_s, 1e-6), 2),
             "decode_tok_s": round(n_decode / max(decode_s, 1e-6), 2),
             "peak_alloc_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),
@@ -690,9 +713,37 @@ def main(argv: Optional[List[str]] = None) -> int:
             file=sys.stderr,
         )
     else:
-        tokens = list(
-            stream.generate(ids, count, a.prefill, recover=not a.no_recover, model_dir=a.model_dir)
+        use_graph_gen = (
+            a.cuda_graph
+            and a.no_recover
+            and a.fast_kernels
+            and a.offload_layers == 0
+            and not a.offload_head
+            and a.kv_dtype in ("fp8", "int8")
+            and a.weight_format == "base3"
         )
+        if use_graph_gen:
+            from f4puli.cuda_graph import DecodeGraphRunner
+
+            h = None
+            for x in ids.split(a.prefill, dim=1):
+                h = stream.advance(x)
+            assert h is not None
+            tokens = []
+            tok = int(head(h)[0, 0].argmax())
+            if tok not in (200001, 200008):
+                tokens.append(tok)
+                if len(tokens) < count:
+                    graph_runner = DecodeGraphRunner(stream, device="cuda")
+                    while len(tokens) < count:
+                        tok = graph_runner.step(tok, stream.at)
+                        if tok in (200001, 200008):
+                            break
+                        tokens.append(tok)
+        else:
+            tokens = list(
+                stream.generate(ids, count, a.prefill, recover=not a.no_recover, model_dir=a.model_dir)
+            )
     gen_s = time.perf_counter() - tg
 
     print(

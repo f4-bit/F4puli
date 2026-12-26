@@ -15,7 +15,7 @@ Kernels:
 from __future__ import annotations
 
 import ctypes
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -1099,15 +1099,25 @@ def cuda_ternary_2bit_gemv(
     return y
 
 
+_Q16_SCRATCH: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
 def cuda_fused_rot_d_512_q16(x: torch.Tensor, d: torch.Tensor):
     k = int(x.size(-1))
     assert k % 512 == 0 and x.dtype == torch.bfloat16 and d.dtype in (torch.float16, torch.float32)
     n_elems = x.numel()
     n_groups = n_elems // 16
-    xq = torch.empty((n_elems,), dtype=torch.int8, device=x.device)
-    xscale = torch.empty((n_groups,), dtype=torch.float32, device=x.device)
-    xsum16 = torch.empty((n_groups,), dtype=torch.int32, device=x.device)
     dev_idx = x.device.index or 0
+    key = (dev_idx, n_elems)
+    scratch = _Q16_SCRATCH.get(key)
+    if scratch is None:
+        xq = torch.empty((n_elems,), dtype=torch.int8, device=x.device)
+        xscale = torch.empty((n_groups,), dtype=torch.float32, device=x.device)
+        xsum16 = torch.empty((n_groups,), dtype=torch.int32, device=x.device)
+        scratch = (xq, xscale, xsum16)
+        _Q16_SCRATCH[key] = scratch
+    else:
+        xq, xscale, xsum16 = scratch
     mod = get_module(dev_idx)
     stream = torch.cuda.current_stream(x.device).cuda_stream
     d_is_fp16 = 1 if d.dtype == torch.float16 else 0
