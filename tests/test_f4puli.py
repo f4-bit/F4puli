@@ -735,3 +735,34 @@ def test_shadow_kv_needle_in_haystack_retrieval():
     yref = dense_bf16.attend(qn, total_len=total_len + 1, q_start_pos=total_len, scale=scale)
     rel = float((ys.float() - yref.float()).norm() / yref.float().norm().clamp_min(1e-6))
     assert rel < 0.05, rel
+
+
+def test_cuda_base3_dp4a_smallb_parity():
+    _require_cuda()
+    if str(MODEL_DIR) not in sys.path:
+        sys.path.insert(0, str(MODEL_DIR))
+    from codec import rot
+    from packed_ops import linear as orig_linear
+    from f4puli.cuda_kernels import (
+        cuda_fused_rot_d_512_q16,
+        cuda_kernels_available,
+        cuda_ternary_base3_dp4a_smallb,
+    )
+
+    if not cuda_kernels_available():
+        pytest.skip("NVRTC CUDA kernels unavailable")
+    torch.manual_seed(909)
+    for M, K in ((19968, 6656), (6656, 19968), (4096, 6656)):
+        q = torch.randint(0, 243, ((M * K + 4) // 5,), device=DEVICE, dtype=torch.uint8)
+        s = torch.randint(100, 150, (M, K // 128), device=DEVICE, dtype=torch.uint8)
+        g = torch.randint(0, 256, (M, K // 64), device=DEVICE, dtype=torch.uint8)
+        r = (torch.ones((M,), device=DEVICE, dtype=torch.float32) * 0.01).half()
+        d = torch.randn((K,), device=DEVICE, dtype=torch.float16)
+        for B in (2, 4, 6):
+            x = torch.randn((1, B, K), device=DEVICE, dtype=torch.bfloat16)
+            z_ref = rot(x.float() * d.float()).to(torch.bfloat16)
+            ref = orig_linear(z_ref, q, s, g, r)
+            xq, xs, xsum = cuda_fused_rot_d_512_q16(x, d)
+            out = cuda_ternary_base3_dp4a_smallb(xq, xs, xsum, q, s, g, r, batch_size=B, warps_per_block=8)
+            rel = float((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
+            assert rel < 0.015, (M, K, B, rel)

@@ -118,19 +118,34 @@ class _GpuMatrix(nn.Module):
                 )
             z = self._rot_d(x, self.d) if self._rot_d is not None else self._rot(x.float() * self.d.float()).to(x.dtype)
             return cuda_ternary_2bit_prefill(z, self.q2, self.s, self.g, self.r)
-        if self.use_dp4a and self.g is not None and x.numel() == self.k_dim and x.is_cuda and self.k_dim % 512 == 0:
-            from f4puli.cuda_kernels import (
-                cuda_fused_rot_d_512_q16,
-                cuda_kernels_available,
-                cuda_ternary_base3_dp4a_gemv,
-            )
-
-            if cuda_kernels_available():
-                xq, xs, xsum = cuda_fused_rot_d_512_q16(x, self.d)
-                return cuda_ternary_base3_dp4a_gemv(
-                    xq, xs, xsum, self.q, self.s, self.g, self.r,
-                    warps_per_block=8, out_shape=(*x.shape[:-1], self.m),
+        if self.use_dp4a and self.g is not None and x.is_cuda and self.k_dim % 512 == 0:
+            if x.numel() == self.k_dim:
+                from f4puli.cuda_kernels import (
+                    cuda_fused_rot_d_512_q16,
+                    cuda_kernels_available,
+                    cuda_ternary_base3_dp4a_gemv,
                 )
+
+                if cuda_kernels_available():
+                    xq, xs, xsum = cuda_fused_rot_d_512_q16(x, self.d)
+                    return cuda_ternary_base3_dp4a_gemv(
+                        xq, xs, xsum, self.q, self.s, self.g, self.r,
+                        warps_per_block=8, out_shape=(*x.shape[:-1], self.m),
+                    )
+            elif x.numel() % self.k_dim == 0 and 2 <= (x.numel() // self.k_dim) <= 8:
+                from f4puli.cuda_kernels import (
+                    cuda_fused_rot_d_512_q16,
+                    cuda_kernels_available,
+                    cuda_ternary_base3_dp4a_smallb,
+                )
+
+                if cuda_kernels_available():
+                    b_sz = x.numel() // self.k_dim
+                    xq, xs, xsum = cuda_fused_rot_d_512_q16(x, self.d)
+                    return cuda_ternary_base3_dp4a_smallb(
+                        xq, xs, xsum, self.q, self.s, self.g, self.r,
+                        batch_size=b_sz, warps_per_block=8, out_shape=(*x.shape[:-1], self.m),
+                    )
         if self._rot_d is not None:
             z = self._rot_d(x, self.d)
             return self._linear(z, self.q, self.s, self.g, self.r)

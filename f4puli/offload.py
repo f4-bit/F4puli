@@ -197,6 +197,20 @@ class _PackedMatrixPlaceholder(nn.Module):
                         xq, xs, xsum, self.q, self.s, self.g, self.r,
                         warps_per_block=8, out_shape=(*x.shape[:-1], int(self.s.size(0))),
                     )
+            elif k_dim % 512 == 0 and x.numel() % k_dim == 0 and 2 <= (x.numel() // k_dim) <= 8:
+                from f4puli.cuda_kernels import (
+                    cuda_fused_rot_d_512_q16,
+                    cuda_kernels_available,
+                    cuda_ternary_base3_dp4a_smallb,
+                )
+
+                if cuda_kernels_available():
+                    b_sz = x.numel() // k_dim
+                    xq, xs, xsum = cuda_fused_rot_d_512_q16(x, self.d)
+                    return cuda_ternary_base3_dp4a_smallb(
+                        xq, xs, xsum, self.q, self.s, self.g, self.r,
+                        batch_size=b_sz, warps_per_block=8, out_shape=(*x.shape[:-1], int(self.s.size(0))),
+                    )
         if self.linear_fn is None:
             from packed_ops import linear as linear_fn
         else:

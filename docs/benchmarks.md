@@ -358,3 +358,41 @@ Cambio de paradigma: en lugar de guardar el KV global en VRAM y expulsar capas/`
 | **512K (`524,288`)** | `64` | **`6.837 / 7.040 GB`** | **`5,012.8`** | **`161.87`** | **`14.07`** (`71.1 ms/tok`) | **Nuevo techo: medio millón de tokens!** |
 
 - **Resultado histórico:** **`512K` (`524,288` tokens)** corre en **`6.84 GB` alloc (`7.04 GB` res.)** y **`4.90 GB` RSS** a **`14.07 tok/s` decode / `161.87 tok/s` prefill** — **más rápido que `131K` denso (`10.46 tok/s`)** y **`25.6×` más rápido que M2 en `256K` (`0.55 tok/s`)**.
+
+---
+
+## 15. Milestone 13 (Camino C) — **Hallazgo `LayerSkip`, kernel `base-3 dp4a small-B` (`4.0–10.7×`) y sinergia A+B+C**
+
+### A. Experimento empírico `LayerSkip / Early-Exit` en `Loyal-Puli-1.5-30B` real (`32` pasos greedy, *zero-shot*)
+
+| Estrategia | Capas omitidas | Prosa (`165` prompt) | Código (`213` prompt) |
+|---|---:|---:|---:|
+| Early-Exit `E=32..42` | `10–20` finales | `0.0% – 12.5%` | `0.0% – 18.8%` |
+| Early-Exit `E=48/52` | `4` finales | `46.9%` (`15/32`) | `56.2%` (`18/32`) |
+| **Middle-Skip `skip_local_16_23`** | **`6` locales** (13 globales intactas) | **`90.6%` (`29/32`)** | **`84.4%` (`27/32`)** |
+| **Middle-Skip `skip_local_16_27`** | **`9` locales** | **`68.8%` (`22/32`)** | **`62.5%` (`20/32`)** |
+| **Middle-Skip `skip_local_14_29`** | **`12` locales** | **`75.0%` (`24/32`)** | **`50.0%` (`16/32`)** |
+
+- **Hallazgo arquitectónico:** en `Loyal-Puli-1.5-30B`, las 13 capas globales NoPE sostienen la columna residual, mientras que las capas locales intermedias (`16–23`) son sorprendentemente redundantes para predicción *top-1* (`84.4%–90.6%` *zero-shot* sin ningún entrenamiento!).
+
+### B. Kernel CUDA `b3_dp4a_smallb_2..8` (`f4puli/cuda_kernels.py`, `0 B` extra VRAM)
+
+| Proyección (`layer-00.st`) | `B` | `fast_linear` (chunked) | **`smallb_dp4a`** | **Speedup** | `rel_err` |
+|---|---:|---:|---:|---:|---:|
+| `mlp.gate_proj` (`19968×6656`) | `2` / `4` / `6` | `2.202` / `2.202` / `2.050 ms` | **`0.294` / `0.440` / `0.424 ms`** | **`7.50×` / `5.00×` / `4.83×`** | `0.00627` |
+| `mlp.down_proj` (`6656×19968`) | `2` / `4` / `6` | `2.484` / `2.471` / `2.483 ms` | **`0.233` / `0.328` / `0.383 ms`** | **`10.67×` / `7.54×` / `6.48×`** | `0.00680` |
+| `self_attn.q_proj` (`4096×6656`) | `2` / `4` / `6` | `0.368` / `0.368` / `0.364 ms` | **`0.055` / `0.080` / `0.091 ms`** | **`6.68×` / `4.59×` / `4.02×`** | `0.00642` |
+
+- **Tests GPU:** `pytest tests/test_f4puli.py -v` -> **36/36 PASSED** (`9.36s`, 0 skipped).
+
+### C. Sinergia A+B+C en código Python real (`266` prompt → `96` tokens, `N=0, head=GPU`)
+
+| Configuración | Modo ejecución | Pasos | Aceptación (`avg_tok/step`) | Paridad vs greedy | Tiempo (`tok/s` incl. prefill) | `Peak alloc / res.` |
+|---|---|---:|---:|---:|---:|---:|
+| M5 (`ngram k=5`) | Eager + chunked | `52` | `67.7%` (`1.85`) | `95/96` | `17.98s` (`5.34`) | `6.666 GB` |
+| M7 (`ngram k=5 + dp4a`) | Eager + chunked | `52` | `67.7%` (`1.85`) | `95/96` | — (`6.31`) | `6.666 GB` |
+| Greedy `--cuda-graph` | **CUDA Graph** | `96` | `—` (`1.00`) | baseline | **`9.33s` (`10.29`)** | `6.679 / 6.837 GB` |
+| **M13 (`ngram k=5 + smallb_dp4a`, dense)** | Eager (sin Graph) | **`39`** | **`79.2%` (`2.46`)** | **`96/96` exacta** | `11.01s` (`8.72`, **`+38%`** vs M7) | `6.679 / 6.778 GB` |
+| **M13 (`ngram k=5 + smallb_dp4a + ShadowKV`)** | Eager (sin Graph) | **`39`** | **`79.2%` (`2.46`)** | **`96/96` exacta** | **`10.23s` (`9.38`, `+49%` vs M7)** | **`6.680 / 6.774 GB`** |
+
+- **Siguiente frontera exacta (`30–45+ tok/s` en 8 GB VRAM):** `ngram + smallb_dp4a` ya reduce `96` tokens a **`39` pasos (`2.46 tok/step`) con `96/96` paridad exacta**, pero todavía paga `~82 ms/paso` de overhead Python/eager. Capturar **CUDA Graphs estáticos para `B=1..6`** (verificación especulativa dentro de grafos) + un borrador *Middle-Skip* (`skip_local_16_23`, `84–91%` aceptación) eliminará ese overhead y acercará directamente la generación en código/RAG a **`30–45+ tok/s`**.

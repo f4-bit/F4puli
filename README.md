@@ -44,10 +44,10 @@ Laboratorio de investigación open source para ejecutar **`LoyalAI/Loyal-Puli-1.
 
 - `README.md`: Contexto, restricciones medidas, hoja de ruta y análisis de alternativas.
 - `docs/audit.md`: Auditoría verificada (`archivo:linea`) del runner y configuración de `LoyalAI/Loyal-Puli-1.5-30B`.
-- `docs/benchmarks.md`: Resultados verificados de paridad, escalado 16K–512K y evolución **M2 → M12 (`2.04 → 18.49 tok/s` @4K, `0.55 → 13.65 tok/s` @256K, `14.07 tok/s` @512K)**.
+- `docs/benchmarks.md`: Resultados verificados de paridad, escalado 16K–512K y evolución **M2 → M13 (`2.04 → 18.49 tok/s` @4K, `0.55 → 13.65 tok/s` @256K, `14.07 tok/s` @512K, `small-B dp4a` `4–10.7×`)**.
 - `docs/optimization_techniques.md`: Análisis técnico y hoja de ruta lossless (CUDA Graphs, fusión, Self-Speculative, Prefix Caching, KIVI, ShadowKV/Quest/InfLLM, async head prefetch).
 - `f4puli/` y `run.py`: Runner CUDA optimizado (`--memory-plan`, offloading asíncrono, `ChunkedHead`, `GlobalKVCache` FP8/INT8/INT4/BF16, `LocalRingKVCache`, `ShadowKVCache`, `flash_kv.py`, `cuda_kernels.py`, `cuda_graph.py` completo/parcial/14-segmentos y `speculative.py`).
-- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`35/35 PASSED`).
+- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`36/36 PASSED`).
 
 ## Uso rápido (WSL2 / Linux CUDA)
 
@@ -85,6 +85,7 @@ python run.py "Answer in one sentence. Why does ice float?" --strength low --max
 - **Contexto ultra-largo sparse (`M12`, `ShadowKV / Quest` — 52 capas + `lm_head` 100% en VRAM):**
   - **`256K` (`top_pages=64`):** **`6.782 / 6.977 GB`**, **`3.24 GB` RSS**, **`162.4 tok/s` encode**, **`13.65 tok/s` decode** (**`24.8×`** vs M2 `0.55 tok/s`).
   - **`512K` (`top_pages=64`):** **`6.837 / 7.040 GB`**, **`4.90 GB` RSS**, **`161.9 tok/s` encode**, **`14.07 tok/s` decode** (**medio millón de tokens en 8 GB VRAM!**).
+- **Speculative Decoding + `small-B dp4a` (`M13`, Camino C):** **`4.0×–10.7×`** más rápido en verificación `B=2..6` (`0 B` extra VRAM), **`79.2%` aceptación (`2.46 tok/step`)**, **`96/96` paridad exacta** y **`9.38 tok/s` incl. prefill en eager** (+`49%` vs M7); descubrimiento empírico *Middle-Skip* (`skip_local_16_23`: **`90.6%` prosa / `84.4%` código** *zero-shot*).
 - **`base-3 + dp4a` (`0 B` extra VRAM):** `s_b3[256]` `uint64_t` funnel-shift LUT en SRAM lleva `mlp.gate_proj` a **`0.234 ms` (`126.9 GB/s`, `9.2×` vs Triton orig.)**.
 - **`2-bit + dp4a` (12–16 GB VRAM):** `mlp.down_proj` alcanza **`0.142 ms` (`256.6 GB/s`, `100%` BW GDDR6, `11.0×` vs Triton orig.)** con **`64/64` paridad exacta**.
 
