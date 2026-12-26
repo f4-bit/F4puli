@@ -12,6 +12,52 @@ FP8_E4M3_MAX = 448.0
 INT8_MAX = 127.0
 INT4_MAX = 7.0
 INT4_GROUP_SIZE = 32
+TQ3_GROUP_SIZE = 64
+
+
+def _quantize_kv_tq3(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Rotate [1, seq, kv_heads, 128] with Hadamard-128 and pack as 3 bit-planes x 16B + group-64 (scale, min)."""
+    from f4puli.flash_kv import had128
+
+    b, seq, h, d = x.shape
+    if d != 128:
+        raise ValueError(f"tq3 requires head_dim=128, got {d}")
+    xr = had128(x.float()).view(b, seq, h, 2, TQ3_GROUP_SIZE)
+    xmin = xr.amin(dim=-1, keepdim=True)
+    xmax = xr.amax(dim=-1, keepdim=True)
+    scale = ((xmax - xmin) / 7.0).clamp_(min=1e-6).to(torch.bfloat16)
+    zp = xmin.to(torch.bfloat16)
+    q_int = ((xr - zp.float()) / scale.float()).round().clamp(0.0, 7.0).to(torch.uint8)
+    u = q_int.view(b, seq, h, 8, 16)
+    b0 = torch.zeros((b, seq, h, 16), dtype=torch.uint8, device=x.device)
+    b1 = torch.zeros_like(b0)
+    b2 = torch.zeros_like(b0)
+    for k in range(8):
+        uk = u[..., k, :]
+        b0 |= (uk & 1) << k
+        b1 |= ((uk >> 1) & 1) << k
+        b2 |= ((uk >> 2) & 1) << k
+    packed = torch.cat((b0, b1, b2), dim=-1).contiguous()
+    return packed, scale.squeeze(-1).contiguous(), zp.squeeze(-1).contiguous()
+
+
+def _dequantize_kv_tq3(
+    q_packed: torch.Tensor,
+    scale: torch.Tensor,
+    zp: torch.Tensor,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    from f4puli.flash_kv import had128
+
+    b, seq, h, _ = q_packed.shape
+    b0 = q_packed[..., 0:16]
+    b1 = q_packed[..., 16:32]
+    b2 = q_packed[..., 32:48]
+    u = torch.empty((b, seq, h, 8, 16), dtype=torch.float32, device=q_packed.device)
+    for k in range(8):
+        u[..., k, :] = (((b0 >> k) & 1) | (((b1 >> k) & 1) << 1) | (((b2 >> k) & 1) << 2)).to(torch.float32)
+    xr = u.view(b, seq, h, 2, TQ3_GROUP_SIZE) * scale.float().unsqueeze(-1) + zp.float().unsqueeze(-1)
+    return had128(xr.view(b, seq, h, 128)).to(out_dtype)
 
 
 def _quantize_kv_int4(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -90,12 +136,14 @@ class GlobalKVCache:
     ):
         if limit < 1:
             raise ValueError(f"limit must be >= 1, got {limit}")
-        if dtype_mode not in ("bf16", "int8", "fp8", "int4"):
+        if dtype_mode not in ("bf16", "int8", "fp8", "int4", "tq3"):
             raise ValueError(f"Unsupported dtype_mode: {dtype_mode}")
         if chunk_size < 1:
             raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
         if dtype_mode == "int4" and head_dim % INT4_GROUP_SIZE != 0:
             raise ValueError(f"int4 KV cache requires head_dim divisible by {INT4_GROUP_SIZE}, got {head_dim}")
+        if dtype_mode == "tq3" and head_dim != 128:
+            raise ValueError(f"tq3 KV cache requires head_dim == 128, got {head_dim}")
 
         self.limit = int(limit)
         self.num_kv_heads = int(num_kv_heads)
@@ -115,6 +163,14 @@ class GlobalKVCache:
             self.v_scale: Optional[torch.Tensor] = None
             self.k_min: Optional[torch.Tensor] = None
             self.v_min: Optional[torch.Tensor] = None
+        elif dtype_mode == "tq3":
+            self.k = torch.empty((1, self.limit, self.num_kv_heads, 48), dtype=torch.uint8, device=device)
+            self.v = torch.empty((1, self.limit, self.num_kv_heads, 48), dtype=torch.uint8, device=device)
+            g_shape = (1, self.limit, self.num_kv_heads, 2)
+            self.k_scale = torch.empty(g_shape, dtype=torch.bfloat16, device=device)
+            self.v_scale = torch.empty(g_shape, dtype=torch.bfloat16, device=device)
+            self.k_min = torch.empty(g_shape, dtype=torch.bfloat16, device=device)
+            self.v_min = torch.empty(g_shape, dtype=torch.bfloat16, device=device)
         elif dtype_mode == "int4":
             self.k = torch.empty((1, self.limit, self.num_kv_heads, self.head_dim // 2), dtype=torch.uint8, device=device)
             self.v = torch.empty((1, self.limit, self.num_kv_heads, self.head_dim // 2), dtype=torch.uint8, device=device)
@@ -145,6 +201,15 @@ class GlobalKVCache:
         if self.dtype_mode == "bf16":
             self.k[:, pos : pos + size].copy_(k)
             self.v[:, pos : pos + size].copy_(v)
+        elif self.dtype_mode == "tq3":
+            kq, ks, km = _quantize_kv_tq3(k)
+            vq, vs, vm = _quantize_kv_tq3(v)
+            self.k[:, pos : pos + size].copy_(kq)
+            self.k_scale[:, pos : pos + size].copy_(ks)
+            self.k_min[:, pos : pos + size].copy_(km)
+            self.v[:, pos : pos + size].copy_(vq)
+            self.v_scale[:, pos : pos + size].copy_(vs)
+            self.v_min[:, pos : pos + size].copy_(vm)
         elif self.dtype_mode == "int4":
             kq, ks, km = _quantize_kv_int4(k)
             vq, vs, vm = _quantize_kv_int4(v)
@@ -227,8 +292,23 @@ class GlobalKVCache:
                 scale=scale,
             ).transpose(1, 2)
 
-        # Quantized path (int4 / int8 / fp8): prefer fused Triton FlashDecoding/FlashAttention
+        # Quantized path (tq3 / int4 / int8 / fp8): prefer fused Triton FlashDecoding/FlashAttention
         if self.use_triton and q.is_cuda:
+            if self.dtype_mode == "tq3":
+                from f4puli.flash_kv import flash_kv_attend_tq3
+
+                return flash_kv_attend_tq3(
+                    q,
+                    self.k,
+                    self.k_scale,
+                    self.k_min,
+                    self.v,
+                    self.v_scale,
+                    self.v_min,
+                    total_len=total_len,
+                    q_start_pos=q_start_pos,
+                    scale=scale,
+                )
             if self.dtype_mode == "int4":
                 from f4puli.flash_kv import flash_kv_attend_int4
 
@@ -273,7 +353,14 @@ class GlobalKVCache:
             if c_start > q_start_pos + q_len - 1:
                 break
 
-            if self.dtype_mode == "int4":
+            if self.dtype_mode == "tq3":
+                k_chunk = _dequantize_kv_tq3(
+                    self.k[:, c_start:c_end], self.k_scale[:, c_start:c_end], self.k_min[:, c_start:c_end], torch.float32
+                )
+                v_chunk = _dequantize_kv_tq3(
+                    self.v[:, c_start:c_end], self.v_scale[:, c_start:c_end], self.v_min[:, c_start:c_end], torch.float32
+                )
+            elif self.dtype_mode == "int4":
                 k_chunk = _dequantize_kv_int4(
                     self.k[:, c_start:c_end], self.k_scale[:, c_start:c_end], self.k_min[:, c_start:c_end], torch.float32
                 )
@@ -312,6 +399,13 @@ class GlobalKVCache:
 
     def update_decode_dyn(self, pos_buf: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:
         """CUDA-Graph-safe single-token quantized write using 1-element GPU int32 pos_buf."""
+        if self.dtype_mode == "tq3":
+            from f4puli.flash_kv import flash_kv_write_decode_tq3_dyn
+
+            flash_kv_write_decode_tq3_dyn(
+                pos_buf, k, v, self.k, self.k_scale, self.k_min, self.v, self.v_scale, self.v_min
+            )
+            return
         if self.dtype_mode == "int4":
             from f4puli.flash_kv import flash_kv_write_decode_int4_dyn
 
@@ -337,6 +431,25 @@ class GlobalKVCache:
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """CUDA-Graph-safe single-token FlashDecoding using 1-element GPU int32 pos_buf."""
+        if self.dtype_mode == "tq3":
+            from f4puli.flash_kv import flash_kv_attend_decode_tq3_dyn
+
+            return flash_kv_attend_decode_tq3_dyn(
+                q,
+                self.k,
+                self.k_scale,
+                self.k_min,
+                self.v,
+                self.v_scale,
+                self.v_min,
+                pos_buf=pos_buf,
+                scale=scale,
+                num_splits=num_splits,
+                out_m=out_m,
+                out_l=out_l,
+                out_acc=out_acc,
+                out=out,
+            )
         if self.dtype_mode == "int4":
             from f4puli.flash_kv import flash_kv_attend_decode_int4_dyn
 

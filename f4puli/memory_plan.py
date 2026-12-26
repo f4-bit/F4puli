@@ -126,7 +126,7 @@ def compute_memory_plan(
         raise ValueError(f"offload_layers must be in [0, {num_layers}], got {offload_layers}")
     if head_chunk_size < 1 or head_chunk_size > vocab_size:
         raise ValueError(f"head_chunk_size must be in [1, {vocab_size}], got {head_chunk_size}")
-    if kv_dtype not in ("bf16", "int8", "fp8", "int4"):
+    if kv_dtype not in ("bf16", "int8", "fp8", "int4", "tq3"):
         raise ValueError(f"Unsupported kv_dtype: {kv_dtype}")
 
     emb_bytes = _file_size_or(model_path / "embedding.st", DEFAULT_EMBEDDING_BYTES)
@@ -171,6 +171,11 @@ def compute_memory_plan(
     elems_per_layer = max_context * num_kv_heads * head_dim
     if kv_dtype == "bf16":
         vram_kv_global = num_global * 2 * elems_per_layer * 2
+    elif kv_dtype == "tq3":
+        # Hadamard-128 + asymmetric group-64 3-bit: 48 B data + 2 * 4 B meta = 56 B/head/tensor
+        data_bytes = (elems_per_layer * 3) // 8
+        meta_per_layer = max_context * num_kv_heads * (head_dim // 64) * 4
+        vram_kv_global = num_global * 2 * (data_bytes + meta_per_layer)
     elif kv_dtype == "int4":
         # int4 asymmetric min-max group-32: 0.5 B/elem + 2 BF16 (scale + min = 4 B) per 32 elements
         data_bytes = elems_per_layer // 2
