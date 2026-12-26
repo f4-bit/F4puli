@@ -191,3 +191,32 @@ Prompt real de repetición de código Python (`205` tokens entrada, `96` tokens 
 | `2bit`, `N=8`, `speculative ngram k=5` (`96` tok) | `7.479 GB` | `8.741 GB`* | — | `2.52` (incl. prefill) | `68.2%` aceptación, `1.88 tok/step` |
 
 *\*Nota técnica importante:* `repack_ternary_to_2bit` usa `torch.int64` temporal durante la carga (~`1.06 GB` pico en MLP grande), lo que eleva `peak_reserved_gb`. **Hallazgo arquitectónico:** en **8 GB VRAM**, el peso extra `+25%` de `2-bit` obliga a descargar capas por PCIe (`~12 GB/s`), limitando el resultado end-to-end a `~4.3–5.0 tok/s` (frente a **`6.36 tok/s`** en `base-3 N=0 head=GPU`). En cambio, en GPUs de **12 GB o 16 GB** (donde las 52 capas `2-bit` + `head` caben 100% residentes en VRAM), **`--weight-format 2bit` aprovecha el kernel de `256.6 GB/s` y permite alcanzar `~20–30 tok/s` en 1 token (y `40–60+ tok/s` con speculative decoding)**.
+
+---
+
+## 9. Milestone 7 — `base-3 + PTX dp4a` con **`0` bytes extra de VRAM** (`126.9 GB/s`)
+
+### Microbenchmark en `layer-00.st` real (`s_b3[256]` `uint64_t` funnel-shift LUT en shared memory)
+
+| Proyección | Triton `_mv` orig. | CUDA `base-3` escalar | CUDA **`base-3 + dp4a`** | **Ancho de banda** | **Speedup vs orig.** | `rel_err` |
+|---|---:|---:|---:|---:|---:|---:|
+| `mlp.gate_proj` (`19968×6656`) | `2.149 ms` | `0.990 ms` | **`0.234 ms`** | **`126.9 GB/s`** | **9.2×** | `0.00586` |
+| `mlp.down_proj` (`6656×19968`) | `1.560 ms` | `0.689 ms` | **`0.237 ms`** | **`125.2 GB/s`** | **6.6×** | `0.00642` |
+| `self_attn.q_proj` (`4096×6656`) | `0.330 ms` | `0.158 ms` | **`0.055 ms`** | **`111.5 GB/s`** | **6.0×** | `0.00575` |
+
+- `repack_base3_to_2bit_kernel` en CUDA: **`2.50 ms`** para `19968×6656` (eliminó el pico temporal `int64`).
+- **Tests GPU:** `pytest tests/test_f4puli.py -q` -> **28/28 PASSED** (`7.67s`).
+- **Paridad greedy real (`N=8`, `fp8`, 64 tokens):** **`64/64` tokens idénticos** (`5.389 GB` alloc, `16.95s`, `3.77 tok/s` incl. prefill).
+
+### Benchmarks end-to-end en 8 GB VRAM (`base-3 + dp4a`, `fp8`)
+
+| Perfil | VRAM Pico (`alloc` / `res.`) | **Encode / Prefill (`tok/s`)** | **Decode (`tok/s`)** | Speedup Decode vs M2 |
+|---|---:|---:|---:|---:|
+| **Max Speed (`N=0`, `head=GPU`, `4K`)** | **`6.766 / 6.839 GB`** | **174.59** | **7.90** | **3.87×** |
+| **Max Speed (`N=0`, `head=GPU`, `16K`)** | **`6.835 / 6.967 GB`** | **179.30** | **7.69** | **3.77×** |
+| **Balanced (`N=0`, `head_chunk=16K`, `16K`)** | **`6.177 / 6.319 GB`** | **173.19** | **5.56** | **2.73×** |
+| **Low-VRAM (`N=14`, `head_chunk=16K`, `256K`)** | **`6.520 / 6.692 GB`** | **121.35** | **3.78** | **6.87×** |
+| **Low-VRAM (`N=16`, `head_chunk=16K`, `256K`)** | **`6.295 / 6.398 GB`** | **124.77** | **3.64** | **6.62×** |
+| **Speculative N-gram (`N=0`, `head=GPU`, `k=5`)** | **`6.666 / 6.770 GB`** | — | **6.31** (incl. prefill) | `1.85 tok/step` (`67.7%` acept.) |
+
+- **Siguiente gran salto en 8 GB VRAM (ver `docs/optimization_techniques.md`):** solo `~44.1 ms` de los `126.6 ms/token` (`7.90 tok/s`) son cómputo ternario; **`~82.5 ms` (65%)** son overhead de lanzamiento Python/PyTorch/ctypes. **CUDA Graphs** + fusión de norma/rotación apuntan directamente a **`~14–18 tok/s`** sin añadir VRAM.

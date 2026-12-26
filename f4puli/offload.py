@@ -50,6 +50,7 @@ class ChunkedHead(nn.Module):
         rot_fn=None,
         linear_fn=None,
         rot_d_fn=None,
+        use_dp4a: bool = False,
     ):
         super().__init__()
         self.chunk_size = int(chunk_size)
@@ -97,12 +98,13 @@ class ChunkedHead(nn.Module):
 class _PackedMatrixPlaceholder(nn.Module):
     """Lightweight matrix module whose packed tensor references are swapped by LayerStreamer."""
 
-    def __init__(self, key_prefix: str, rot_fn=None, linear_fn=None, rot_d_fn=None):
+    def __init__(self, key_prefix: str, rot_fn=None, linear_fn=None, rot_d_fn=None, use_dp4a: bool = False):
         super().__init__()
         self.key_prefix = key_prefix
         self.rot_fn = rot_fn
         self.linear_fn = linear_fn
         self.rot_d_fn = rot_d_fn
+        self.use_dp4a = bool(use_dp4a)
         self.q: Optional[torch.Tensor] = None
         self.s: Optional[torch.Tensor] = None
         self.d: Optional[torch.Tensor] = None
@@ -118,6 +120,21 @@ class _PackedMatrixPlaceholder(nn.Module):
         self.r = gpu_tensors.get(f"{k}.r")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_dp4a and self.g is not None and x.is_cuda:
+            k_dim = int(x.size(-1))
+            if x.numel() == k_dim and k_dim % 512 == 0:
+                from f4puli.cuda_kernels import (
+                    cuda_fused_rot_d_512_q16,
+                    cuda_kernels_available,
+                    cuda_ternary_base3_dp4a_gemv,
+                )
+
+                if cuda_kernels_available():
+                    xq, xs, xsum = cuda_fused_rot_d_512_q16(x, self.d)
+                    return cuda_ternary_base3_dp4a_gemv(
+                        xq, xs, xsum, self.q, self.s, self.g, self.r,
+                        warps_per_block=8, out_shape=(*x.shape[:-1], int(self.s.size(0))),
+                    )
         if self.linear_fn is None:
             from packed_ops import linear as linear_fn
         else:
@@ -145,6 +162,7 @@ class LayerStreamer:
         rot_fn=None,
         linear_fn=None,
         rot_d_fn=None,
+        use_dp4a: bool = False,
     ):
         self.layer_modules = layer_modules
         self.device = device
@@ -177,7 +195,7 @@ class LayerStreamer:
             for name, sub in list(mod.named_modules()):
                 if isinstance(sub, nn.Linear):
                     ph = _PackedMatrixPlaceholder(
-                        f"{name}.weight", rot_fn=rot_fn, linear_fn=linear_fn, rot_d_fn=rot_d_fn
+                        f"{name}.weight", rot_fn=rot_fn, linear_fn=linear_fn, rot_d_fn=rot_d_fn, use_dp4a=use_dp4a
                     )
                     mod.set_submodule(name, ph)
                     matrices.append(ph)

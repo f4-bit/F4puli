@@ -526,3 +526,34 @@ def test_cuda_2bit_dp4a_gemv_and_prefill_parity():
     out_pre = cuda_ternary_2bit_prefill(zp, q2, s, g, r, row_chunk=2048)
     rel_pre = float((out_pre.float() - ref_pre.float()).norm() / ref_pre.float().norm().clamp_min(1e-6))
     assert rel_pre < 1e-3, rel_pre
+
+
+def test_cuda_base3_dp4a_gemv_parity():
+    _require_cuda()
+    if str(MODEL_DIR) not in sys.path:
+        sys.path.insert(0, str(MODEL_DIR))
+    from codec import rot
+    from packed_ops import linear as orig_linear
+    from f4puli.cuda_kernels import (
+        cuda_fused_rot_d_512_q16,
+        cuda_kernels_available,
+        cuda_ternary_base3_dp4a_gemv,
+    )
+
+    if not cuda_kernels_available():
+        pytest.skip("NVRTC CUDA kernels unavailable")
+    torch.manual_seed(777)
+    for M, K in ((19968, 6656), (6656, 19968), (4096, 6656)):
+        x = torch.randn((1, 1, K), device=DEVICE, dtype=torch.bfloat16)
+        d = torch.randn((K,), device=DEVICE, dtype=torch.float16)
+        q = torch.randint(0, 243, ((M * K + 4) // 5,), device=DEVICE, dtype=torch.uint8)
+        s = torch.randint(100, 150, (M, K // 128), device=DEVICE, dtype=torch.uint8)
+        g = torch.randint(0, 256, (M, K // 64), device=DEVICE, dtype=torch.uint8)
+        r = (torch.ones((M,), device=DEVICE, dtype=torch.float32) * 0.01).half()
+
+        z_ref = rot(x.float() * d.float()).to(torch.bfloat16)
+        ref = orig_linear(z_ref, q, s, g, r)
+        xq, xs, xsum = cuda_fused_rot_d_512_q16(x, d)
+        out = cuda_ternary_base3_dp4a_gemv(xq, xs, xsum, q, s, g, r, warps_per_block=8)
+        rel = float((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
+        assert rel < 0.015, (M, K, rel)

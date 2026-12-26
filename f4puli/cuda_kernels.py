@@ -25,6 +25,7 @@ extern "C" {
 
 __constant__ float c_exp2[256];
 __constant__ float c_gain[4];
+__constant__ unsigned long long c_b3_u64[256];
 
 __device__ __forceinline__ float bf16_to_f32(unsigned short h) {
     return __uint_as_float(((unsigned int)h) << 16);
@@ -217,8 +218,10 @@ __global__ void ternary_gemm_smallb_sm89(
     // Tile K in chunks of 1024 BF16 elems -> max 8 * 1024 * 2 = 16 KB shared memory
     __shared__ float s_exp2[256];
     __shared__ float s_gain[4];
+    __shared__ unsigned long long s_b3[256];
     for (int idx = threadIdx.x; idx < 256; idx += blockDim.x) {
         s_exp2[idx] = c_exp2[idx];
+        s_b3[idx] = c_b3_u64[idx];
     }
     if (threadIdx.x < 4) s_gain[threadIdx.x] = c_gain[threadIdx.x];
     __syncthreads();
@@ -317,8 +320,10 @@ __global__ void ternary_2bit_gemv_sm89(
 
     __shared__ float s_exp2[256];
     __shared__ float s_gain[4];
+    __shared__ unsigned long long s_b3[256];
     for (int idx = threadIdx.x; idx < 256; idx += blockDim.x) {
         s_exp2[idx] = c_exp2[idx];
+        s_b3[idx] = c_b3_u64[idx];
     }
     if (threadIdx.x < 4) s_gain[threadIdx.x] = c_gain[threadIdx.x];
     __syncthreads();
@@ -469,8 +474,10 @@ __global__ void ternary_2bit_dp4a_gemv_sm89(
 
     __shared__ float s_exp2[256];
     __shared__ float s_gain[4];
+    __shared__ unsigned long long s_b3[256];
     for (int idx = threadIdx.x; idx < 256; idx += blockDim.x) {
         s_exp2[idx] = c_exp2[idx];
+        s_b3[idx] = c_b3_u64[idx];
     }
     if (threadIdx.x < 4) s_gain[threadIdx.x] = c_gain[threadIdx.x];
     __syncthreads();
@@ -512,6 +519,160 @@ __global__ void ternary_2bit_dp4a_gemv_sm89(
     if (lane == 0) {
         Y[row] = f32_to_bf16(acc);
     }
+}
+
+__device__ __forceinline__ void unpack_base3_5_u(
+    unsigned int b,
+    unsigned int &d0, unsigned int &d1, unsigned int &d2, unsigned int &d3, unsigned int &d4
+) {
+    // Exact cascade for all b in [0..242] returning unsigned digits in {0, 1, 2}
+    unsigned int q1 = (b * 171u) >> 9;
+    d0 = b - 3u * q1;
+    unsigned int q2 = (q1 * 171u) >> 9;
+    d1 = q1 - 3u * q2;
+    unsigned int q3 = (q2 * 171u) >> 9;
+    d2 = q2 - 3u * q3;
+    unsigned int q4 = (q3 * 171u) >> 9;
+    d3 = q3 - 3u * q4;
+    d4 = q4;
+}
+
+__global__ void ternary_base3_dp4a_gemv_sm89(
+    const signed char* __restrict__ Xq,
+    const float* __restrict__ Xscale,
+    const int* __restrict__ Xsum16,
+    const unsigned char* __restrict__ Q,
+    const unsigned char* __restrict__ Scale,
+    const unsigned char* __restrict__ Gain,
+    const void* __restrict__ Ref,
+    unsigned short* __restrict__ Y,
+    int M,
+    int K,
+    int r_is_fp16,
+    int total_q_bytes
+) {
+    // ZERO extra VRAM! Processes aligned 16-weight groups using EXACTLY 4 bytes of base-3 Q per group,
+    // 128-bit int4 Xq load, and 4x PTX dp4a.s32.s32 with borrow-free sum16 bias.
+    const int n_warps = blockDim.x >> 5;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * n_warps + warp_id;
+
+    __shared__ float s_exp2[256];
+    __shared__ float s_gain[4];
+    __shared__ unsigned long long s_b3[256];
+    for (int idx = threadIdx.x; idx < 256; idx += blockDim.x) {
+        s_exp2[idx] = c_exp2[idx];
+        s_b3[idx] = c_b3_u64[idx];
+    }
+    if (threadIdx.x < 4) s_gain[threadIdx.x] = c_gain[threadIdx.x];
+    __syncthreads();
+
+    if (row >= M) return;
+
+    const float ref = r_is_fp16
+        ? fp16_to_f32(__ldg(((const unsigned short*)Ref) + row))
+        : __ldg(((const float*)Ref) + row);
+
+    const int n_groups = K >> 4;
+    const int k_s_stride = K >> 7;
+    const int k_g_stride = K >> 6;
+    const long long row_start = (long long)row * (long long)K;
+    const unsigned char* row_s = Scale + (long long)row * k_s_stride;
+    const unsigned char* row_g = Gain + (long long)row * k_g_stride;
+    const int4* Xq4 = (const int4*)Xq;
+
+    // Starting byte/rem for g = lane; each stride of +32 groups = +512 weights = +102 bytes + 2 rem
+    long long i0 = row_start + ((long long)lane << 4);
+    long long b0 = i0 / 5;
+    int r0 = (int)(i0 - b0 * 5);
+
+    float acc = 0.0f;
+
+    for (int g = lane; g < n_groups; g += 32) {
+        const unsigned int byte0 = __ldg(Q + b0);
+        const unsigned int byte1 = (b0 + 1 < total_q_bytes) ? __ldg(Q + b0 + 1) : 0u;
+        const unsigned int byte2 = (b0 + 2 < total_q_bytes) ? __ldg(Q + b0 + 2) : 0u;
+        const unsigned int byte3 = (b0 + 3 < total_q_bytes) ? __ldg(Q + b0 + 3) : 0u;
+
+        // ZERO local-memory spill! Pack 4x5=20 bytes into two 64-bit registers + shift by r0*8!
+        const unsigned long long v0 = s_b3[byte0];  // bytes 0..4  (40 bits)
+        const unsigned long long v1 = s_b3[byte1];  // bytes 5..9  (40 bits)
+        const unsigned long long v2 = s_b3[byte2];  // bytes 10..14 (40 bits)
+        const unsigned long long v3 = s_b3[byte3];  // bytes 15..19 (40 bits)
+
+        // Assemble contiguous 20-byte window across (lo: bytes 0..7, mid: bytes 8..15, hi: bytes 16..19)
+        const unsigned long long lo  = v0 | (v1 << 40);
+        const unsigned long long mid = (v1 >> 24) | (v2 << 16) | (v3 << 56);
+        const unsigned long long hi  = v3 >> 8;
+
+        // Shift right by r0 bytes (0..4) -> exact 16 bytes in (out_lo, out_hi)
+        const int sh = r0 << 3;
+        const unsigned long long out_lo = (r0 == 0) ? lo : ((lo >> sh) | (mid << (64 - sh)));
+        const unsigned long long out_hi = (r0 == 0) ? mid : ((mid >> sh) | (hi << (64 - sh)));
+
+        const int w0 = (int)(out_lo & 0xffffffffull);
+        const int w1 = (int)(out_lo >> 32);
+        const int w2 = (int)(out_hi & 0xffffffffull);
+        const int w3 = (int)(out_hi >> 32);
+
+        const int4 x4 = __ldg(Xq4 + g);
+        int dot = 0;
+        dot = dp4a_s32(w0, x4.x, dot);
+        dot = dp4a_s32(w1, x4.y, dot);
+        dot = dp4a_s32(w2, x4.z, dot);
+        dot = dp4a_s32(w3, x4.w, dot);
+        dot -= __ldg(Xsum16 + g);
+
+        const float sc = s_exp2[__ldg(row_s + (g >> 3))];
+        const float ga = s_gain[(__ldg(row_g + (g >> 2)) >> ((g & 3) << 1)) & 3];
+        acc += (float)dot * (__ldg(Xscale + g) * ga * sc);
+
+        // Advance by +512 weights = +102 bytes + 2 remainder
+        b0 += 102;
+        r0 += 2;
+        const int carry = (r0 >= 5);
+        r0 -= carry * 5;
+        b0 += carry;
+    }
+
+    acc = warp_reduce_sum(acc * ref);
+    if (lane == 0) {
+        Y[row] = f32_to_bf16(acc);
+    }
+}
+
+__global__ void repack_base3_to_2bit_kernel(
+    const unsigned char* __restrict__ Q,
+    unsigned int* __restrict__ Q2,
+    int M,
+    int K,
+    int total_q_bytes
+) {
+    // 1 thread per uint32_t (16 weights) -> zero temporary VRAM!
+    const int n_words = K >> 4;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total_words = M * n_words;
+    if (idx >= total_words) return;
+
+    const int row = idx / n_words;
+    const int g = idx - row * n_words;
+    const long long i0 = (long long)row * K + ((long long)g << 4);
+    const long long b0 = i0 / 5;
+    const int r0 = (int)(i0 - b0 * 5);
+
+    unsigned int d[20];
+    unpack_base3_5_u(__ldg(Q + b0), d[0], d[1], d[2], d[3], d[4]);
+    unpack_base3_5_u((b0 + 1 < total_q_bytes) ? __ldg(Q + b0 + 1) : 0u, d[5], d[6], d[7], d[8], d[9]);
+    unpack_base3_5_u((b0 + 2 < total_q_bytes) ? __ldg(Q + b0 + 2) : 0u, d[10], d[11], d[12], d[13], d[14]);
+    unpack_base3_5_u((b0 + 3 < total_q_bytes) ? __ldg(Q + b0 + 3) : 0u, d[15], d[16], d[17], d[18], d[19]);
+
+    unsigned int word = 0u;
+    #pragma unroll
+    for (int p = 0; p < 16; ++p) {
+        word |= (d[r0 + p] << (p << 1));
+    }
+    Q2[idx] = word;
 }
 
 __global__ void expand_2bit_chunk(
@@ -698,8 +859,10 @@ class _CudaKernelModule:
             raise RuntimeError(f"cuModuleLoadData failed: {err}")
 
         self.fn_ternary = self._get_fn(b"ternary_gemv_v2_sm89")
+        self.fn_ternary_base3_dp4a = self._get_fn(b"ternary_base3_dp4a_gemv_sm89")
         self.fn_ternary_2bit = self._get_fn(b"ternary_2bit_gemv_sm89")
         self.fn_ternary_2bit_dp4a = self._get_fn(b"ternary_2bit_dp4a_gemv_sm89")
+        self.fn_repack_2bit = self._get_fn(b"repack_base3_to_2bit_kernel")
         self.fn_expand_2bit = self._get_fn(b"expand_2bit_chunk")
         self.fn_rot_q16 = self._get_fn(b"fused_rot_d_512_q16")
         self.fn_ternary_smallb = self._get_fn(b"ternary_gemm_smallb_sm89")
@@ -708,8 +871,17 @@ class _CudaKernelModule:
 
         exp2_lut = np.exp2((np.arange(256, dtype=np.float32) - 128.0) / 24.0).astype(np.float32)
         gain_lut = np.array([0.62, 0.86, 1.12, 1.48], dtype=np.float32)
+        b3_u64 = np.zeros((256,), dtype=np.uint64)
+        for b in range(243):
+            v = b
+            packed = 0
+            for p in range(5):
+                packed |= (v % 3) << (8 * p)
+                v //= 3
+            b3_u64[b] = packed
         self._upload_const(b"c_exp2", exp2_lut)
         self._upload_const(b"c_gain", gain_lut)
+        self._upload_const(b"c_b3_u64", b3_u64)
 
         # Reusable ctypes argument storage to avoid per-launch allocations
         self._ptr_boxes = [ctypes.c_uint64(0) for _ in range(12)]
@@ -847,17 +1019,56 @@ def cuda_ternary_gemm_smallb(
 
 
 def repack_ternary_to_2bit(q: torch.Tensor, m: int, k: int) -> torch.Tensor:
-    """Repack base-3 packed ternary weights (5 trits/byte) into 2-bit uint32 (16 trits/word)."""
+    """Repack base-3 packed ternary weights (5 trits/byte) into 2-bit uint32 (16 trits/word) with zero temp VRAM."""
     assert k % 16 == 0
+    if q.is_cuda and cuda_kernels_available():
+        q2 = torch.empty((m, k // 16), dtype=torch.uint32, device=q.device)
+        dev_idx = q.device.index or 0
+        mod = get_module(dev_idx)
+        stream = torch.cuda.current_stream(q.device).cuda_stream
+        total_words = m * (k // 16)
+        grid_x = (total_words + 255) // 256
+        mod._launch(mod.fn_repack_2bit, grid_x, 256, 0, [q.contiguous(), q2, m, k, int(q.numel())], stream)
+        return q2
     total = m * k
-    # Decode base-3 digits {0, 1, 2} representing {-1, 0, +1}
     qf = q.to(torch.int16)
     digits = torch.stack([(qf // div) % 3 for div in (1, 3, 9, 27, 81)], dim=1).reshape(-1)[:total]
-    words = digits.view(m, k // 16, 16).to(torch.int64)
-    packed = torch.zeros((m, k // 16), dtype=torch.int64, device=q.device)
+    words = digits.view(m, k // 16, 16).to(torch.int32)
+    packed = torch.zeros((m, k // 16), dtype=torch.int32, device=q.device)
     for p in range(16):
         packed |= words[:, :, p] << (2 * p)
-    return packed.to(torch.uint32).contiguous()
+    return packed.view(torch.uint32).contiguous()
+
+
+def cuda_ternary_base3_dp4a_gemv(
+    xq: torch.Tensor,
+    xscale: torch.Tensor,
+    xsum16: torch.Tensor,
+    q: torch.Tensor,
+    s: torch.Tensor,
+    g: torch.Tensor,
+    r: torch.Tensor,
+    warps_per_block: int = 8,
+    out_shape=None,
+) -> torch.Tensor:
+    m = int(s.size(0))
+    k = int(xq.numel())
+    y = torch.empty(out_shape if out_shape is not None else (1, 1, m), dtype=torch.bfloat16, device=q.device)
+    dev_idx = q.device.index or 0
+    mod = get_module(dev_idx)
+    stream = torch.cuda.current_stream(q.device).cuda_stream
+    r_is_fp16 = 1 if r.dtype == torch.float16 else 0
+    assert r.dtype in (torch.float16, torch.float32), f"Unsupported Ref dtype: {r.dtype}"
+    grid_x = (m + warps_per_block - 1) // warps_per_block
+    mod._launch(
+        mod.fn_ternary_base3_dp4a,
+        grid_x,
+        warps_per_block * 32,
+        0,
+        [xq, xscale, xsum16, q, s, g, r, y, m, k, r_is_fp16, int(q.numel())],
+        stream,
+    )
+    return y
 
 
 def cuda_ternary_2bit_gemv(

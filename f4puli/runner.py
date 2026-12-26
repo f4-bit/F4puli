@@ -68,7 +68,16 @@ def _import_model_modules(model_dir: Path):
 
 
 class _GpuMatrix(nn.Module):
-    def __init__(self, d: Dict[str, torch.Tensor], k: str, rot_fn, linear_fn, rot_d_fn=None, weight_format: str = "base3"):
+    def __init__(
+        self,
+        d: Dict[str, torch.Tensor],
+        k: str,
+        rot_fn,
+        linear_fn,
+        rot_d_fn=None,
+        weight_format: str = "base3",
+        use_dp4a: bool = True,
+    ):
         super().__init__()
         self.s, self.d = d[k + ".s"], d[k + ".d"]
         self.g = d.get(k + ".g")
@@ -76,6 +85,7 @@ class _GpuMatrix(nn.Module):
         self._rot = rot_fn
         self._linear = linear_fn
         self._rot_d = rot_d_fn
+        self.use_dp4a = bool(use_dp4a)
         self.m = int(self.s.size(0))
         self.k_dim = int(self.d.size(0))
         self.q2 = None
@@ -108,6 +118,19 @@ class _GpuMatrix(nn.Module):
                 )
             z = self._rot_d(x, self.d) if self._rot_d is not None else self._rot(x.float() * self.d.float()).to(x.dtype)
             return cuda_ternary_2bit_prefill(z, self.q2, self.s, self.g, self.r)
+        if self.use_dp4a and self.g is not None and x.numel() == self.k_dim and x.is_cuda and self.k_dim % 512 == 0:
+            from f4puli.cuda_kernels import (
+                cuda_fused_rot_d_512_q16,
+                cuda_kernels_available,
+                cuda_ternary_base3_dp4a_gemv,
+            )
+
+            if cuda_kernels_available():
+                xq, xs, xsum = cuda_fused_rot_d_512_q16(x, self.d)
+                return cuda_ternary_base3_dp4a_gemv(
+                    xq, xs, xsum, self.q, self.s, self.g, self.r,
+                    warps_per_block=8, out_shape=(*x.shape[:-1], self.m),
+                )
         if self._rot_d is not None:
             z = self._rot_d(x, self.d)
             return self._linear(z, self.q, self.s, self.g, self.r)
@@ -140,6 +163,7 @@ def load_model(
     pin_memory: bool,
     fast_kernels: bool = True,
     weight_format: str = "base3",
+    use_dp4a: bool = True,
     device: str = "cuda",
 ):
     load_file = mods["load_file"]
@@ -216,6 +240,7 @@ def load_model(
                             linear_fn,
                             rot_d_fn=rot_d_fn,
                             weight_format=weight_format,
+                            use_dp4a=(use_dp4a and fast_kernels),
                         ),
                     )
                 elif "layernorm" in k:
@@ -229,6 +254,7 @@ def load_model(
         rot_fn=rot_fn,
         linear_fn=linear_fn,
         rot_d_fn=rot_d_fn,
+        use_dp4a=(use_dp4a and fast_kernels),
     )
     return m.eval(), head, streamer
 
@@ -509,6 +535,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--fast-kernels", dest="fast_kernels", action="store_true", default=True)
     ap.add_argument("--no-fast-kernels", dest="fast_kernels", action="store_false")
     ap.add_argument("--weight-format", choices=["base3", "2bit"], default="base3")
+    ap.add_argument("--dp4a", dest="use_dp4a", action="store_true", default=True)
+    ap.add_argument("--no-dp4a", dest="use_dp4a", action="store_false")
     ap.add_argument("--speculative", choices=["none", "ngram"], default="none")
     ap.add_argument("--draft-k", type=int, default=5)
     ap.add_argument("--ngram-max", type=int, default=4)
@@ -564,6 +592,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         pin_memory=pin_memory,
         fast_kernels=a.fast_kernels,
         weight_format=a.weight_format,
+        use_dp4a=a.use_dp4a,
         device="cuda",
     )
     load_s = time.perf_counter() - t0
