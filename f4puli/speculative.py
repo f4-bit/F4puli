@@ -19,6 +19,8 @@ class SpeculativeStats:
     steps: int = 0
     proposed_draft_tokens: int = 0
     accepted_draft_tokens: int = 0
+    prefill_s: float = 0.0
+    decode_s: float = 0.0
 
     @property
     def acceptance_rate(self) -> float:
@@ -182,4 +184,119 @@ def speculative_generate(
             commit = [last_tok] + draft[:accepted]
             _ = stream._step(ids.new_tensor([commit]))
 
+    return generated, stats
+
+
+@torch.inference_mode()
+def speculative_generate_graph(
+    stream,
+    ids: torch.Tensor,
+    count: int,
+    chunk: int = 512,
+    *,
+    draft_k: int = 5,
+    ngram_max: int = 4,
+    stop_tokens: Tuple[int, ...] = (200001, 200008),
+) -> Tuple[List[int], SpeculativeStats]:
+    """Lossless Prompt-Lookup speculative decode using dual static CUDA Graphs (B=1 & B=draft_k+1)."""
+    import time
+    from f4puli.cuda_graph import SpeculativeGraphRunner
+
+    if count <= 0:
+        return [], SpeculativeStats()
+
+    drafter = PromptLookupDrafter(ngram_max=ngram_max, draft_k=draft_k)
+    stats = SpeculativeStats()
+
+    torch.cuda.synchronize()
+    tp = time.perf_counter()
+    h = None
+    for x in ids.split(chunk, dim=1):
+        h = stream.advance(x)
+    assert h is not None
+    torch.cuda.synchronize()
+    stats.prefill_s = time.perf_counter() - tp
+
+    history: List[int] = ids[0].tolist()
+    generated: List[int] = []
+
+    first_tok = int(stream.head(h)[0, 0].argmax())
+    if first_tok in stop_tokens:
+        return generated, stats
+    generated.append(first_tok)
+    history.append(first_tok)
+    stats.total_tokens = 1
+    stats.steps = 1
+
+    if len(generated) >= count:
+        return generated, stats
+
+    runner = SpeculativeGraphRunner(stream, draft_k=draft_k, device="cuda")
+    torch.cuda.synchronize()
+    td = time.perf_counter()
+
+    while len(generated) < count:
+        remaining = count - len(generated)
+        draft = drafter.propose(history)
+        if draft:
+            max_draft = min(len(draft), draft_k, remaining - 1, stream.end - stream.at - runner.batch_k)
+            draft = draft[: max(0, max_draft)]
+
+        last_tok = generated[-1]
+        if not draft:
+            next_tok = runner.step_1(last_tok, stream.at)
+            stats.steps += 1
+            if next_tok in stop_tokens:
+                break
+            generated.append(next_tok)
+            history.append(next_tok)
+            stats.total_tokens = len(generated)
+            continue
+
+        k = len(draft)
+        anchor_at = stream.at
+        preds = runner.step_k([last_tok] + draft, pos=anchor_at)
+
+        stats.steps += 1
+        stats.proposed_draft_tokens += k
+
+        accepted = 0
+        stopped = False
+        for j in range(k):
+            if preds[j] == draft[j]:
+                accepted += 1
+                if draft[j] in stop_tokens:
+                    stopped = True
+                    break
+                generated.append(draft[j])
+                history.append(draft[j])
+                if len(generated) >= count:
+                    stopped = True
+                    break
+            else:
+                corr = preds[j]
+                if corr in stop_tokens:
+                    stopped = True
+                    break
+                generated.append(corr)
+                history.append(corr)
+                break
+        else:
+            bonus = preds[k]
+            if bonus in stop_tokens or len(generated) >= count:
+                stopped = True
+            else:
+                generated.append(bonus)
+                history.append(bonus)
+
+        stats.accepted_draft_tokens += accepted
+        stats.total_tokens = len(generated)
+        if stopped:
+            break
+
+        # Zero-recompute rollback: just restore ring slots if wrapped and rewind stream.at!
+        runner.rollback_to(anchor_at + 1 + accepted, anchor_at)
+
+    torch.cuda.synchronize()
+    stats.decode_s = time.perf_counter() - td
     return generated, stats

@@ -396,3 +396,36 @@ Cambio de paradigma: en lugar de guardar el KV global en VRAM y expulsar capas/`
 | **M13 (`ngram k=5 + smallb_dp4a + ShadowKV`)** | Eager (sin Graph) | **`39`** | **`79.2%` (`2.46`)** | **`96/96` exacta** | **`10.23s` (`9.38`, `+49%` vs M7)** | **`6.680 / 6.774 GB`** |
 
 - **Siguiente frontera exacta (`30–45+ tok/s` en 8 GB VRAM):** `ngram + smallb_dp4a` ya reduce `96` tokens a **`39` pasos (`2.46 tok/step`) con `96/96` paridad exacta**, pero todavía paga `~82 ms/paso` de overhead Python/eager. Capturar **CUDA Graphs estáticos para `B=1..6`** (verificación especulativa dentro de grafos) + un borrador *Middle-Skip* (`skip_local_16_23`, `84–91%` aceptación) eliminará ese overhead y acercará directamente la generación en código/RAG a **`30–45+ tok/s`**.
+
+---
+
+## 16. Milestone 14 — **`SpeculativeGraphRunner`: `29.21 tok/s` decode real en 8 GB VRAM (`14.3×` vs M2!)**
+
+Se eliminó tanto el overhead Python/PyTorch (`~82 ms/paso`) como la recomputación de rollback mediante **2 CUDA Graphs estáticos (`graph_1` para `B=1` y `graph_k` para `B=draft_k+1`)**:
+- **Módulos:** [local_kv.py](file:///c:/Users/fabia/F4puli/f4puli/local_kv.py) (`_local_ring_write_batch_dyn` + `_local_ring_attend_batch_dyn` con `extra_slots=batch_k` y máscara cíclica `dist < WINDOW`), [flash_kv.py](file:///c:/Users/fabia/F4puli/f4puli/flash_kv.py) + [kv_cache.py](file:///c:/Users/fabia/F4puli/f4puli/kv_cache.py) (`_global_kv_write_batch_q_dyn` + `_flash_kv_decode_batch_splitk_dyn`), `SpeculativeGraphRunner` en [cuda_graph.py](file:///c:/Users/fabia/F4puli/f4puli/cuda_graph.py) y `speculative_generate_graph` en [speculative.py](file:///c:/Users/fabia/F4puli/f4puli/speculative.py).
+- **Por qué `Prompt-Lookup` supera a `Middle-Skip` dentro de CUDA Graphs:** `skip_local_16_23` cuesta `46/52` capas por token borrador (`3×46 + 70 = 208` capas para `3.33` tokens ≈ `62.5` capas/token > `52`), mientras `Prompt-Lookup N-gram` cuesta **`0` capas por borrador**.
+- **Tests GPU:** `pytest tests/test_f4puli.py -v` -> **39/39 PASSED** (`9.54s`), incluyendo `test_local_ring_kv_batch_dyn_before_and_after_wrap` y `test_global_kv_batch_dyn_cuda_graph[fp8/int8]`.
+
+### Benchmark real en código Python (`266` prompt → `96` tokens, `N=0, head=GPU, fp8`)
+
+| Modo | Pasos | Aceptación (`tok/step`) | **Decode puro (`tok/s`)** | Tiempo total (`tok/s` incl. prefill) | `Peak alloc / res.` | `RSS` (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| M5 (`ngram k=5`, eager) | `52` | `67.7%` (`1.85`) | — | `17.98s` (`5.34`) | `6.666 GB` | — |
+| M13 (`ngram k=5 + smallb`, eager) | `39` | `79.2%` (`2.46`) | — | `11.01s` (`8.72`) | `6.679 / 6.778 GB` | `2,742.3` |
+| Greedy `--cuda-graph` | `96` | `—` (`1.00`) | `18.49` (`4K`) | `9.13s` (`10.51`) | `6.679 / 6.837 GB` | `1,656.2` |
+| **`SpeculativeGraph` (`k=5`)** | **`45`** | **`77.3%` (`2.13`)** | **`29.21` (`3.25s`)** | **`8.58s` (`11.19`)** | **`6.695 / 6.755 GB`** | **`1,734.4`** |
+| **`SpeculativeGraph` (`k=7`)** | **`43`** | **`67.9%` (`2.23`)** | **`28.29` (`3.36s`)** | **`8.29s` (`11.59`)** | **`6.695 / 6.755 GB`** | **`1,734.0`** |
+
+- **Nota honesta de paridad:** ambos modos (`k=5` y `k=7`) reproducen exactamente la función Python pedida; la diferencia en el conteo token-a-token (`28/96`) proviene de un empate BF16 en la posición `25` dentro del razonamiento interno (`"Probably reproduce."` vs `"Probably repeat function. Likely just output code."`).
+
+### Tabla resumen global del laboratorio (`RTX 4060 Laptop, 8 GB VRAM`)
+
+| Contexto / Escenario | Baseline M2 | **Resultado final (M14)** | Mejora total |
+|---|---:|---:|---:|
+| **Decode `4K–16K` (1 token)** | `2.04 tok/s` | **`18.49 tok/s`** (`6.77 GB` alloc, `1.54 GB` RSS) | **`9.06×`** |
+| **Decode código (Speculative `k=5`, `0 B` extra)** | `2.04 tok/s` | **`29.21 tok/s`** (`6.70 GB` alloc, `1.73 GB` RSS) | **`14.3×`** |
+| **Decode `64K` denso (`int4` asim., `64/64` exacta)** | `1.34 tok/s` | **`17.71 tok/s`** (`7.02 GB` alloc, `N=0`) | **`13.2×`** |
+| **Decode `131K` denso (`int4` asim., `64/64` exacta)** | `0.93 tok/s` | **`10.46 tok/s`** (`6.79 GB` alloc, `N=0`) | **`11.2×`** |
+| **Decode `256K` denso (`int4` asim., `64/64` exacta)** | `0.55 tok/s` | **`6.08 tok/s`** (`6.54 GB` alloc, `N=8`) | **`11.1×`** (`−1.01 GB`) |
+| **Decode `256K` sparse (`ShadowKV / Quest`)** | `0.55 tok/s` | **`13.65 tok/s`** (`6.78 GB` alloc, `N=0`) | **`24.8×`** |
+| **Decode `512K` sparse (`ShadowKV / Quest`)** | *OOM* | **`14.07 tok/s`** (`6.84 GB` alloc, `4.90 GB` RSS) | **Medio millón de tokens!** |

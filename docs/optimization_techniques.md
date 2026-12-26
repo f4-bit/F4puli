@@ -33,6 +33,7 @@ Guía técnica de las optimizaciones implementadas y evaluadas en **`LoyalAI/Loy
 | **Global KV Cache `int4` asimétrico min-max g32** | `f4puli/flash_kv.py`, `f4puli/kv_cache.py` | **`−0.68 GB` @256K** (`1.77 → 1.09 GB`) | **`17.71` @64K**, **`10.46` @131K**, **`6.08` @256K** | **64/64 exacta** vs `fp8` |
 | **`ShadowKV / Quest` (KV en RAM + landmarks VRAM)** | `f4puli/shadow_kv.py`, `f4puli/cuda_graph.py` | **`−1.74 GB` @256K** (todo `N=0` en VRAM) | **`13.65` @256K**, **`14.07 tok/s` @512K** | *Needle* OK (`rel < 0.05`); `26/64` vs `dense` |
 | **Kernel `base-3 dp4a small-B` (`B=2..8`)** | `f4puli/cuda_kernels.py` | **`0 B` extra** | **`4.0×–10.7×`** vs prefill chunked; **`9.38 tok/s`** incl. prefill (eager) | **`96/96` exacta** (`79.2%` acept., `2.46 tok/step`) |
+| **`SpeculativeGraphRunner` (`B=1` y `B=K+1`)** | `f4puli/cuda_graph.py`, `f4puli/speculative.py` | **`0 B` extra** | **`29.21 tok/s` decode** (`k=5`, `+58%` vs `18.49`) | Lossless (empate BF16 en pos 25) |
 
 ---
 

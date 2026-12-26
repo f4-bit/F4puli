@@ -906,3 +906,229 @@ def flash_kv_attend_int4(
         num_stages=2,
     )
     return out
+
+
+# --- Batch (B tokens) CUDA-Graph-safe FP8/INT8 global KV write + Split-K decode ---
+
+@triton.jit
+def _global_kv_write_batch_q_dyn(
+    K_in,
+    V_in,
+    K_q,
+    K_s,
+    V_q,
+    V_s,
+    PosPtr,
+    in_s_l,
+    in_s_h,
+    kv_s_l,
+    kv_s_h,
+    s_s_l,
+    s_s_h,
+    HEAD_DIM: tl.constexpr,
+    QMAX: tl.constexpr,
+    IS_FP8: tl.constexpr,
+):
+    kv_h = tl.program_id(0)
+    t = tl.program_id(1)
+    pos = tl.load(PosPtr) + t
+    offs_d = tl.arange(0, HEAD_DIM)
+    in_off = t * in_s_l + kv_h * in_s_h + offs_d
+
+    k = tl.load(K_in + in_off).to(tl.float32)
+    k_absmax = tl.maximum(tl.max(tl.abs(k), axis=0), 1e-6)
+    k_scale = k_absmax / QMAX
+    k_scaled = tl.minimum(tl.maximum(k / k_scale, -QMAX), QMAX)
+    k_out = k_scaled.to(tl.float8e4nv) if IS_FP8 else tl.extra.cuda.libdevice.rint(k_scaled).to(tl.int8)
+    tl.store(K_q + pos * kv_s_l + kv_h * kv_s_h + offs_d, k_out)
+    tl.store(K_s + pos * s_s_l + kv_h * s_s_h, k_scale.to(tl.bfloat16))
+
+    v = tl.load(V_in + in_off).to(tl.float32)
+    v_absmax = tl.maximum(tl.max(tl.abs(v), axis=0), 1e-6)
+    v_scale = v_absmax / QMAX
+    v_scaled = tl.minimum(tl.maximum(v / v_scale, -QMAX), QMAX)
+    v_out = v_scaled.to(tl.float8e4nv) if IS_FP8 else tl.extra.cuda.libdevice.rint(v_scaled).to(tl.int8)
+    tl.store(V_q + pos * kv_s_l + kv_h * kv_s_h + offs_d, v_out)
+    tl.store(V_s + pos * s_s_l + kv_h * s_s_h, v_scale.to(tl.bfloat16))
+
+
+@triton.jit
+def _flash_kv_decode_batch_splitk_dyn(
+    Q,
+    K,
+    KS,
+    V,
+    VS,
+    OutM,
+    OutL,
+    OutAcc,
+    PosPtr,
+    num_splits,
+    scale,
+    q_s_b,
+    q_s_l,
+    q_s_h,
+    q_s_d,
+    kv_s_b,
+    kv_s_l,
+    kv_s_h,
+    kv_s_d,
+    s_s_b,
+    s_s_l,
+    s_s_h,
+    GROUP: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    IS_FP8: tl.constexpr,
+):
+    """CUDA-Graph-safe batched Split-K FlashDecoding for B query tokens."""
+    kv_h = tl.program_id(0)
+    split_id = tl.program_id(1)
+    t = tl.program_id(2)
+    total_len = tl.load(PosPtr) + t + 1
+    blocks_total = (total_len + BLOCK_N - 1) // BLOCK_N
+    blocks_per_split = (blocks_total + num_splits - 1) // num_splits
+    split_start = split_id * blocks_per_split * BLOCK_N
+    split_end = tl.minimum(split_start + blocks_per_split * BLOCK_N, total_len)
+
+    offs_g = tl.arange(0, GROUP)
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_n = tl.arange(0, BLOCK_N)
+
+    m = tl.full((GROUP,), -float("inf"), dtype=tl.float32)
+    l = tl.zeros((GROUP,), dtype=tl.float32)
+    acc = tl.zeros((GROUP, HEAD_DIM), dtype=tl.float32)
+
+    if split_start < split_end:
+        q_ptrs = Q + t * q_s_l + (kv_h * GROUP + offs_g[:, None]) * q_s_h + offs_d[None, :] * q_s_d
+        q = tl.load(q_ptrs).to(tl.bfloat16)
+
+        for start_n in range(split_start, split_end, BLOCK_N):
+            n_idx = start_n + offs_n
+            n_mask = n_idx < split_end
+
+            k_ptrs = K + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_d[None, :] * kv_s_d
+            ks_ptrs = KS + n_idx[:, None] * s_s_l + kv_h * s_s_h
+            kq = tl.load(k_ptrs, mask=n_mask[:, None], other=0.0 if IS_FP8 else 0)
+            ks = tl.load(ks_ptrs, mask=n_mask[:, None], other=0.0)
+            k = (kq.to(tl.float32) * ks.to(tl.float32)).to(tl.bfloat16)
+
+            scores = tl.dot(q, tl.trans(k)).to(tl.float32) * scale
+            scores = tl.where(n_mask[None, :], scores, -float("inf"))
+
+            m_chunk = tl.max(scores, axis=1)
+            m_new = tl.maximum(m, m_chunk)
+            alpha = tl.where(m > -float("inf"), tl.exp(m - m_new), 0.0)
+            p = tl.where(n_mask[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+
+            v_ptrs = V + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_d[None, :] * kv_s_d
+            vs_ptrs = VS + n_idx[:, None] * s_s_l + kv_h * s_s_h
+            vq = tl.load(v_ptrs, mask=n_mask[:, None], other=0.0 if IS_FP8 else 0)
+            vs = tl.load(vs_ptrs, mask=n_mask[:, None], other=0.0)
+            v = (vq.to(tl.float32) * vs.to(tl.float32)).to(tl.bfloat16)
+
+            l = l * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v).to(tl.float32)
+            m = m_new
+
+    num_kv_heads = tl.num_programs(0)
+    base_ml = ((t * num_kv_heads + kv_h) * num_splits + split_id) * GROUP + offs_g
+    tl.store(OutM + base_ml, m)
+    tl.store(OutL + base_ml, l)
+    base_acc = (((t * num_kv_heads + kv_h) * num_splits + split_id) * GROUP + offs_g[:, None]) * HEAD_DIM + offs_d[None, :]
+    tl.store(OutAcc + base_acc, acc)
+
+
+def flash_kv_write_batch_dyn(
+    pos_buf: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    k_q: torch.Tensor,
+    k_s: torch.Tensor,
+    v_q: torch.Tensor,
+    v_s: torch.Tensor,
+) -> None:
+    b_sz = int(k_in.shape[1])
+    is_fp8 = k_q.dtype == torch.float8_e4m3fn
+    _global_kv_write_batch_q_dyn[(int(k_q.shape[2]), b_sz)](
+        k_in,
+        v_in,
+        k_q,
+        k_s,
+        v_q,
+        v_s,
+        pos_buf,
+        k_in.stride(1),
+        k_in.stride(2),
+        k_q.stride(1),
+        k_q.stride(2),
+        k_s.stride(1),
+        k_s.stride(2),
+        HEAD_DIM=k_q.shape[3],
+        QMAX=448.0 if is_fp8 else 127.0,
+        IS_FP8=is_fp8,
+        num_warps=4,
+    )
+
+
+def flash_kv_attend_batch_dyn(
+    q: torch.Tensor,
+    k_q: torch.Tensor,
+    k_s: torch.Tensor,
+    v_q: torch.Tensor,
+    v_s: torch.Tensor,
+    pos_buf: torch.Tensor,
+    scale: float,
+    num_splits: int = 16,
+    out_m: Optional[torch.Tensor] = None,
+    out_l: Optional[torch.Tensor] = None,
+    out_acc: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    b_sz = int(q.shape[1])
+    num_q_heads = int(q.shape[2])
+    num_kv_heads = int(k_q.shape[2])
+    head_dim = int(q.shape[3])
+    group = num_q_heads // num_kv_heads
+    if out_m is None:
+        out_m = torch.empty((b_sz, num_kv_heads, num_splits, group), dtype=torch.float32, device=q.device)
+    if out_l is None:
+        out_l = torch.empty((b_sz, num_kv_heads, num_splits, group), dtype=torch.float32, device=q.device)
+    if out_acc is None:
+        out_acc = torch.empty((b_sz, num_kv_heads, num_splits, group, head_dim), dtype=torch.float32, device=q.device)
+
+    _flash_kv_decode_batch_splitk_dyn[(num_kv_heads, num_splits, b_sz)](
+        q,
+        k_q,
+        k_s,
+        v_q,
+        v_s,
+        out_m,
+        out_l,
+        out_acc,
+        pos_buf,
+        num_splits,
+        scale,
+        *q.stride(),
+        *k_q.stride(),
+        k_s.stride(0),
+        k_s.stride(1),
+        k_s.stride(2),
+        GROUP=group,
+        HEAD_DIM=head_dim,
+        BLOCK_N=64,
+        IS_FP8=(k_q.dtype == torch.float8_e4m3fn),
+        num_warps=4,
+        num_stages=2,
+    )
+
+    m_max = out_m.amax(dim=2, keepdim=True)
+    alpha = torch.exp(out_m - m_max)
+    alpha = torch.where(torch.isfinite(out_m), alpha, torch.zeros_like(alpha))
+    l_sum = (out_l * alpha).sum(dim=2).clamp_min(1e-20).unsqueeze(-1)
+    acc_sum = (out_acc * alpha.unsqueeze(-1)).sum(dim=2)
+    res = (acc_sum / l_sum).to(q.dtype).reshape(1, b_sz, num_q_heads, head_dim).contiguous()
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res

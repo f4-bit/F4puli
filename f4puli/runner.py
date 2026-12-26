@@ -775,17 +775,44 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     tg = time.perf_counter()
     if a.speculative == "ngram":
-        from f4puli.speculative import speculative_generate
+        use_spec_graph = (
+            a.cuda_graph
+            and a.fast_kernels
+            and a.offload_layers == 0
+            and not a.offload_head
+            and a.kv_dtype in ("fp8", "int8")
+            and a.kv_mode == "dense"
+            and a.weight_format == "base3"
+            and 1 <= a.draft_k <= 7
+        )
+        if use_spec_graph:
+            from f4puli.speculative import speculative_generate_graph
 
-        tokens, spec_stats = speculative_generate(
-            stream, ids, count, a.prefill, draft_k=a.draft_k, ngram_max=a.ngram_max
-        )
-        print(
-            f"Speculative (ngram, k={a.draft_k}): steps={spec_stats.steps} "
-            f"proposed={spec_stats.proposed_draft_tokens} accepted={spec_stats.accepted_draft_tokens} "
-            f"accept_rate={spec_stats.acceptance_rate*100:.1f}% avg_tok_per_step={spec_stats.avg_tokens_per_step:.2f}",
-            file=sys.stderr,
-        )
+            tokens, spec_stats = speculative_generate_graph(
+                stream, ids, count, a.prefill, draft_k=a.draft_k, ngram_max=a.ngram_max
+            )
+            dec_tps = (len(tokens) - 1) / max(spec_stats.decode_s, 1e-6)
+            pre_tps = ids.shape[1] / max(spec_stats.prefill_s, 1e-6)
+            print(
+                f"SpeculativeGraph (ngram, k={a.draft_k}): steps={spec_stats.steps} "
+                f"proposed={spec_stats.proposed_draft_tokens} accepted={spec_stats.accepted_draft_tokens} "
+                f"accept_rate={spec_stats.acceptance_rate*100:.1f}% avg_tok_per_step={spec_stats.avg_tokens_per_step:.2f} "
+                f"| prefill={pre_tps:.2f} tok/s ({spec_stats.prefill_s:.2f}s) "
+                f"| decode={dec_tps:.2f} tok/s ({spec_stats.decode_s:.2f}s)",
+                file=sys.stderr,
+            )
+        else:
+            from f4puli.speculative import speculative_generate
+
+            tokens, spec_stats = speculative_generate(
+                stream, ids, count, a.prefill, draft_k=a.draft_k, ngram_max=a.ngram_max
+            )
+            print(
+                f"Speculative (ngram, k={a.draft_k}): steps={spec_stats.steps} "
+                f"proposed={spec_stats.proposed_draft_tokens} accepted={spec_stats.accepted_draft_tokens} "
+                f"accept_rate={spec_stats.acceptance_rate*100:.1f}% avg_tok_per_step={spec_stats.avg_tokens_per_step:.2f}",
+                file=sys.stderr,
+            )
     else:
         use_graph_gen = (
             a.cuda_graph

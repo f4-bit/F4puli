@@ -381,3 +381,269 @@ class ShadowDecodeGraphRunner:
 
         self.stream.at = pos + 1
         return int(self.static_next_tok.item())
+
+
+class SpeculativeGraphRunner:
+    """Dual static CUDA Graphs (B=1 and B=draft_k+1) for lossless Prompt-Lookup speculative decode.
+
+    Eliminates Python/PyTorch launch overhead (~82 ms/step) AND rollback recomputation:
+    - graph_1: single-token decode step (when no n-gram draft is found).
+    - graph_k: batched B=draft_k+1 verification step using b3_dp4a_smallb + batched ring/global KV.
+    """
+
+    def __init__(self, stream, draft_k: int = 5, device: str = "cuda"):
+        self.stream = stream
+        self.model = stream.model
+        self.head = stream.head
+        self.c = stream.c
+        self.device = device
+        self.draft_k = int(draft_k)
+        self.batch_k = self.draft_k + 1
+        assert 2 <= self.batch_k <= 8, f"draft_k+1 must be in [2..8], got {self.batch_k}"
+        self._apply_rope = stream.mods["apply_rotary_pos_emb"]
+
+        num_layers = len(self.model.layers)
+        if stream.streamer.offloaded_indices or isinstance(self.head, ChunkedHead):
+            raise ValueError("SpeculativeGraphRunner requires offload_layers == 0 and head on GPU")
+        if stream.kv_dtype not in ("fp8", "int8"):
+            raise ValueError("SpeculativeGraphRunner requires fp8 or int8 dense global KV cache")
+
+        if stream.end <= 8192:
+            self.num_splits = 16
+        elif stream.end <= 65536:
+            self.num_splits = 32
+        else:
+            self.num_splits = 64
+
+        for i in range(num_layers):
+            if self.c.layer_types[i] == "full_attention" and stream.global_cache[i] is None:
+                stream.global_cache[i] = GlobalKVCache(
+                    limit=stream.end,
+                    num_kv_heads=2,
+                    head_dim=128,
+                    dtype_mode=stream.kv_dtype,
+                    device=device,
+                    chunk_size=stream.kv_chunk_size,
+                    use_triton=True,
+                )
+
+        self.window = self.c.sliding_window - 1
+        self.local_indices: List[int] = [
+            i for i in range(num_layers) if self.c.layer_types[i] == "sliding_attention"
+        ]
+        self.ring_caches: List[Optional[LocalRingKVCache]] = [None] * num_layers
+        for i in self.local_indices:
+            rc = LocalRingKVCache(
+                window=self.window,
+                num_kv_heads=2,
+                head_dim=128,
+                device=device,
+                extra_slots=self.batch_k,
+            )
+            past = stream.local_cache[i]
+            if past is not None:
+                rc.sync_from_linear(past[0], past[1], next_pos=stream.at)
+            self.ring_caches[i] = rc
+        stream.local_cache = [None] * num_layers
+        torch.cuda.empty_cache()
+
+        # Backup buffers for wrap-around rollback (tiny: ~240 KB total across 39 local layers)
+        self._bak_k = torch.empty((len(self.local_indices), self.batch_k, 2, 128), dtype=torch.bfloat16, device=device)
+        self._bak_v = torch.empty((len(self.local_indices), self.batch_k, 2, 128), dtype=torch.bfloat16, device=device)
+        self._bak_slots: Optional[torch.Tensor] = None
+
+        # Static buffers for B=1
+        self.static_x1 = torch.empty((1, 1, self.c.hidden_size), dtype=torch.bfloat16, device=device)
+        self.static_pos = torch.zeros((1,), dtype=torch.int32, device=device)
+        self.static_pos_1d = self.static_pos.view(1, 1)
+        self.static_tok1 = torch.empty((1,), dtype=torch.int64, device=device)
+        self._tok_buf1 = torch.empty((1, 1), dtype=torch.long, device=device)
+        self._attn_out1 = torch.empty((1, 1, 32, 128), dtype=torch.bfloat16, device=device)
+        self._split_m1 = torch.empty((2, self.num_splits, 16), dtype=torch.float32, device=device)
+        self._split_l1 = torch.empty((2, self.num_splits, 16), dtype=torch.float32, device=device)
+        self._split_acc1 = torch.empty((2, self.num_splits, 16, 128), dtype=torch.float32, device=device)
+
+        # Static buffers for B=batch_k
+        bk = self.batch_k
+        self.static_xk = torch.empty((1, bk, self.c.hidden_size), dtype=torch.bfloat16, device=device)
+        self.static_pos_k = torch.zeros((1, bk), dtype=torch.int32, device=device)
+        self.static_preds_k = torch.empty((bk,), dtype=torch.int64, device=device)
+        self._tok_bufk = torch.empty((1, bk), dtype=torch.long, device=device)
+        self._attn_outk = torch.empty((1, bk, 32, 128), dtype=torch.bfloat16, device=device)
+        self._split_mk = torch.empty((bk, 2, self.num_splits, 16), dtype=torch.float32, device=device)
+        self._split_lk = torch.empty((bk, 2, self.num_splits, 16), dtype=torch.float32, device=device)
+        self._split_acck = torch.empty((bk, 2, self.num_splits, 16, 128), dtype=torch.float32, device=device)
+
+        self.graph_1: Optional[torch.cuda.CUDAGraph] = None
+        self.graph_k: Optional[torch.cuda.CUDAGraph] = None
+        self._captured_at = stream.at
+        self._capture()
+
+    def _forward_1(self) -> None:
+        m = self.model
+        x = self.static_x1
+        cos, sin = m.rotary_emb(x, self.static_pos_1d)
+        for i, b in enumerate(m.layers):
+            a = b.self_attn
+            h = b.input_layernorm(x)
+            q = a.q_proj(h).view(1, 1, 32, 128).transpose(1, 2)
+            k = a.k_proj(h).view(1, 1, 2, 128).transpose(1, 2)
+            v = a.v_proj(h).view(1, 1, 2, 128)
+            q = a.qk_norm(q) * a.qk_scale_factor
+            k = a.qk_norm(k)
+            if self.c.layer_rope_theta[i]:
+                q, k = self._apply_rope(q, k, cos, sin)
+            k = k.transpose(1, 2).contiguous()
+            q = q.transpose(1, 2).contiguous()
+
+            if self.c.layer_types[i] == "sliding_attention":
+                rc = self.ring_caches[i]
+                assert rc is not None
+                rc.write_decode_dyn(self.static_pos, k, v)
+                y = rc.attend_decode_dyn(q, self.static_pos, scale=a.scaling, out=self._attn_out1)
+            else:
+                gc = self.stream.global_cache[i]
+                assert gc is not None
+                gc.update_decode_dyn(self.static_pos, k, v)
+                y = gc.attend_decode_dyn(
+                    q,
+                    self.static_pos,
+                    scale=a.scaling,
+                    num_splits=self.num_splits,
+                    out_m=self._split_m1,
+                    out_l=self._split_l1,
+                    out_acc=self._split_acc1,
+                    out=self._attn_out1,
+                )
+            y = y.reshape(1, 1, -1)
+            x = x + b.post_attention_layernorm(a.o_proj(y * torch.sigmoid(a.gate_proj(h))))
+            x = x + b.post_feedforward_layernorm(b.mlp(b.pre_feedforward_layernorm(x)))
+
+        h_out = m.norm(x)
+        logits = self.head(h_out)[0, 0]
+        self.static_tok1.copy_(logits.argmax().view(1))
+
+    def _forward_k(self) -> None:
+        m = self.model
+        bk = self.batch_k
+        x = self.static_xk
+        cos, sin = m.rotary_emb(x, self.static_pos_k)
+        for i, b in enumerate(m.layers):
+            a = b.self_attn
+            h = b.input_layernorm(x)
+            q = a.q_proj(h).view(1, bk, 32, 128).transpose(1, 2)
+            k = a.k_proj(h).view(1, bk, 2, 128).transpose(1, 2)
+            v = a.v_proj(h).view(1, bk, 2, 128)
+            q = a.qk_norm(q) * a.qk_scale_factor
+            k = a.qk_norm(k)
+            if self.c.layer_rope_theta[i]:
+                q, k = self._apply_rope(q, k, cos, sin)
+            k = k.transpose(1, 2).contiguous()
+            q = q.transpose(1, 2).contiguous()
+
+            if self.c.layer_types[i] == "sliding_attention":
+                rc = self.ring_caches[i]
+                assert rc is not None
+                rc.write_batch_dyn(self.static_pos, k, v)
+                y = rc.attend_batch_dyn(q, self.static_pos, scale=a.scaling, out=self._attn_outk)
+            else:
+                gc = self.stream.global_cache[i]
+                assert gc is not None
+                gc.update_batch_dyn(self.static_pos, k, v)
+                y = gc.attend_batch_dyn(
+                    q,
+                    self.static_pos,
+                    scale=a.scaling,
+                    num_splits=self.num_splits,
+                    out_m=self._split_mk,
+                    out_l=self._split_lk,
+                    out_acc=self._split_acck,
+                    out=self._attn_outk,
+                )
+            y = y.reshape(1, bk, -1)
+            x = x + b.post_attention_layernorm(a.o_proj(y * torch.sigmoid(a.gate_proj(h))))
+            x = x + b.post_feedforward_layernorm(b.mlp(b.pre_feedforward_layernorm(x)))
+
+        h_out = m.norm(x)
+        logits = self.head(h_out)[0]
+        self.static_preds_k.copy_(logits.argmax(dim=-1))
+
+    @torch.inference_mode()
+    def _capture(self) -> None:
+        self.static_pos.fill_(self._captured_at)
+        self.static_pos_k.copy_(
+            torch.arange(self._captured_at, self._captured_at + self.batch_k, dtype=torch.int32, device=self.device).view(1, -1)
+        )
+        self.static_x1.zero_()
+        self.static_xk.zero_()
+
+        side = torch.cuda.Stream(device=self.device)
+        side.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                self._forward_1()
+                self._forward_k()
+        torch.cuda.current_stream(self.device).wait_stream(side)
+
+        self.graph_1 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph_1):
+            self._forward_1()
+
+        self.graph_k = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph_k):
+            self._forward_k()
+
+    @torch.inference_mode()
+    def step_1(self, token_id: int, pos: int) -> int:
+        assert self.graph_1 is not None
+        self._tok_buf1.fill_(token_id)
+        self.static_x1.copy_(self.model.embed_tokens(self._tok_buf1))
+        self.static_pos.fill_(pos)
+        self.graph_1.replay()
+        self.stream.at = pos + 1
+        return int(self.static_tok1.item())
+
+    @torch.inference_mode()
+    def step_k(self, token_ids: List[int], pos: int) -> List[int]:
+        """Verify up to batch_k tokens starting at pos using graph_k; caller handles rollback_to()."""
+        assert self.graph_k is not None
+        n = len(token_ids)
+        assert 1 <= n <= self.batch_k
+        padded = token_ids + [0] * (self.batch_k - n)
+
+        # Save overwritten ring slots only when ring buffer has wrapped past ring_cap
+        ring_cap = self.window + self.batch_k
+        if pos + self.batch_k > ring_cap:
+            slots = (torch.arange(pos, pos + self.batch_k, device=self.device) % ring_cap).long()
+            self._bak_slots = slots
+            for li, l_idx in enumerate(self.local_indices):
+                rc = self.ring_caches[l_idx]
+                assert rc is not None
+                self._bak_k[li].copy_(rc.k_buf[0, slots])
+                self._bak_v[li].copy_(rc.v_buf[0, slots])
+        else:
+            self._bak_slots = None
+
+        self._tok_bufk.copy_(torch.tensor([padded], dtype=torch.long, device=self.device))
+        self.static_xk.copy_(self.model.embed_tokens(self._tok_bufk))
+        self.static_pos.fill_(pos)
+        self.static_pos_k.copy_(
+            torch.arange(pos, pos + self.batch_k, dtype=torch.int32, device=self.device).view(1, -1)
+        )
+        self.graph_k.replay()
+        return self.static_preds_k[:n].tolist()
+
+    @torch.inference_mode()
+    def rollback_to(self, new_pos: int, anchor_pos: int) -> None:
+        """Zero-recompute rollback: restore evicted ring slots if wrapped, then set stream.at = new_pos."""
+        if self._bak_slots is not None and new_pos < anchor_pos + self.batch_k:
+            keep = new_pos - anchor_pos
+            if keep < self.batch_k:
+                rst_slots = self._bak_slots[keep:]
+                for li, l_idx in enumerate(self.local_indices):
+                    rc = self.ring_caches[l_idx]
+                    assert rc is not None
+                    rc.k_buf[0, rst_slots] = self._bak_k[li, keep:]
+                    rc.v_buf[0, rst_slots] = self._bak_v[li, keep:]
+        self._bak_slots = None
+        self.stream.at = new_pos

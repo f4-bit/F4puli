@@ -766,3 +766,91 @@ def test_cuda_base3_dp4a_smallb_parity():
             out = cuda_ternary_base3_dp4a_smallb(xq, xs, xsum, q, s, g, r, batch_size=B, warps_per_block=8)
             rel = float((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
             assert rel < 0.015, (M, K, B, rel)
+
+
+def test_local_ring_kv_batch_dyn_before_and_after_wrap():
+    _require_cuda()
+    from f4puli.local_kv import LocalRingKVCache
+
+    torch.manual_seed(1111)
+    window = 64
+    b_sz = 6
+    scale = 1.0 / (128 ** 0.5)
+    rc = LocalRingKVCache(window=window, num_kv_heads=2, head_dim=128, device=DEVICE, extra_slots=b_sz)
+    pos_buf = torch.zeros((1,), dtype=torch.int32, device=DEVICE)
+    out_buf = torch.empty((1, b_sz, 32, 128), dtype=torch.bfloat16, device=DEVICE)
+
+    hist_k, hist_v = [], []
+    pos = 0
+    while pos < window + 24:
+        kb = torch.randn((1, b_sz, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        vb = torch.randn((1, b_sz, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        qb = torch.randn((1, b_sz, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        hist_k.append(kb)
+        hist_v.append(vb)
+        pos_buf.fill_(pos)
+        rc.write_batch_dyn(pos_buf, kb, vb)
+        rc.attend_batch_dyn(qb, pos_buf, scale=scale, out=out_buf)
+
+        if pos in (0, 6, 54, 60, 66, 78):
+            k_all = torch.cat(hist_k, dim=1)
+            v_all = torch.cat(hist_v, dim=1)
+            for t in range(b_sz):
+                p_cur = pos + t
+                k_sl = k_all[:, max(0, p_cur + 1 - window) : p_cur + 1]
+                v_sl = v_all[:, max(0, p_cur + 1 - window) : p_cur + 1]
+                ref = F.scaled_dot_product_attention(
+                    qb[:, t : t + 1].transpose(1, 2).float(),
+                    k_sl.transpose(1, 2).float(),
+                    v_sl.transpose(1, 2).float(),
+                    enable_gqa=True,
+                    scale=scale,
+                ).transpose(1, 2)
+                rel = float((out_buf[:, t : t + 1].float() - ref).norm() / ref.norm().clamp_min(1e-6))
+                assert rel < 0.015, (pos, t, rel)
+        pos += b_sz
+
+
+@pytest.mark.parametrize("dtype_mode", ["fp8", "int8"])
+def test_global_kv_batch_dyn_cuda_graph(dtype_mode):
+    _require_cuda()
+    torch.manual_seed(1212)
+    b_sz = 6
+    limit = 128
+    scale = 1.0 / (128 ** 0.5)
+    gc = GlobalKVCache(limit=limit, dtype_mode=dtype_mode, device=DEVICE, use_triton=True)
+    gc.fill_synthetic(10, seed=3)
+
+    q_buf = torch.randn((1, b_sz, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    k_buf = torch.randn((1, b_sz, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    v_buf = torch.randn((1, b_sz, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    pos_buf = torch.tensor([10], dtype=torch.int32, device=DEVICE)
+    out_buf = torch.empty_like(q_buf)
+    om = torch.empty((b_sz, 2, 4, 16), dtype=torch.float32, device=DEVICE)
+    ol = torch.empty((b_sz, 2, 4, 16), dtype=torch.float32, device=DEVICE)
+    oa = torch.empty((b_sz, 2, 4, 16, 128), dtype=torch.float32, device=DEVICE)
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        gc.update_batch_dyn(pos_buf, k_buf, v_buf)
+        gc.attend_batch_dyn(q_buf, pos_buf, scale=scale, num_splits=4, out_m=om, out_l=ol, out_acc=oa, out=out_buf)
+    torch.cuda.current_stream().wait_stream(side)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gc.update_batch_dyn(pos_buf, k_buf, v_buf)
+        gc.attend_batch_dyn(q_buf, pos_buf, scale=scale, num_splits=4, out_m=om, out_l=ol, out_acc=oa, out=out_buf)
+
+    for pos in (10, 16):
+        kn = torch.randn((1, b_sz, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        vn = torch.randn((1, b_sz, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        qn = torch.randn((1, b_sz, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        k_buf.copy_(kn)
+        v_buf.copy_(vn)
+        q_buf.copy_(qn)
+        pos_buf.fill_(pos)
+        graph.replay()
+        ref = gc.attend(qn, total_len=pos + b_sz, q_start_pos=pos, scale=scale)
+        rel = float((out_buf.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
+        assert rel < 0.015, (dtype_mode, pos, rel)

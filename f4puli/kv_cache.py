@@ -374,3 +374,42 @@ class GlobalKVCache:
             out_acc=out_acc,
             out=out,
         )
+
+    def update_batch_dyn(self, pos_buf: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:
+        """CUDA-Graph-safe B-token quantized write starting at GPU pos_buf[0]."""
+        if self.dtype_mode not in ("fp8", "int8"):
+            raise ValueError("update_batch_dyn requires fp8 or int8 kv cache")
+        from f4puli.flash_kv import flash_kv_write_batch_dyn
+
+        flash_kv_write_batch_dyn(pos_buf, k, v, self.k, self.k_scale, self.v, self.v_scale)
+
+    def attend_batch_dyn(
+        self,
+        q: torch.Tensor,
+        pos_buf: torch.Tensor,
+        scale: float,
+        num_splits: int = 16,
+        out_m: Optional[torch.Tensor] = None,
+        out_l: Optional[torch.Tensor] = None,
+        out_acc: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """CUDA-Graph-safe B-token FlashDecoding starting at GPU pos_buf[0]."""
+        if self.dtype_mode not in ("fp8", "int8"):
+            raise ValueError("attend_batch_dyn requires fp8 or int8 kv cache")
+        from f4puli.flash_kv import flash_kv_attend_batch_dyn
+
+        return flash_kv_attend_batch_dyn(
+            q,
+            self.k,
+            self.k_scale,
+            self.v,
+            self.v_scale,
+            pos_buf=pos_buf,
+            scale=scale,
+            num_splits=num_splits,
+            out_m=out_m,
+            out_l=out_l,
+            out_acc=out_acc,
+            out=out,
+        )
