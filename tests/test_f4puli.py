@@ -660,3 +660,78 @@ def test_global_kv_dyn_write_and_attend_cuda_graph(dtype_mode):
         ref = gc.attend(qn, total_len=pos + 1, q_start_pos=pos, scale=scale)
         rel = float((out_buf.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
         assert rel < 0.015, (dtype_mode, pos, rel)
+
+
+# --- ShadowKVCache (Quest + CPU FP8 KV) tests ---
+
+def test_shadow_kv_short_context_exact_fp8_parity():
+    _require_cuda()
+    from f4puli.shadow_kv import PAGE_SIZE, ShadowKVCache
+
+    torch.manual_seed(606)
+    limit = 256
+    scale = 1.0 / (128 ** 0.5)
+    dense = GlobalKVCache(limit=limit, dtype_mode="fp8", device=DEVICE, use_triton=True)
+    shadow = ShadowKVCache(limit=limit, top_pages=8, device=DEVICE, pin_memory=True)
+
+    # Prefill 100 tokens (spans page 0 + partial page 1)
+    k1 = torch.randn((1, 100, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    v1 = torch.randn((1, 100, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    q1 = torch.randn((1, 100, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    dense.update(0, k1, v1)
+    shadow.update(0, k1, v1)
+
+    y_ref = dense.attend(q1, total_len=100, q_start_pos=0, scale=scale)
+    y_sh = shadow.attend(q1, total_len=100, q_start_pos=0, scale=scale)
+    rel_pre = float((y_sh.float() - y_ref.float()).norm() / y_ref.float().norm().clamp_min(1e-6))
+    assert rel_pre < 1e-3, rel_pre
+
+    # Decode across page boundary (100 -> 132, crossing PAGE_SIZE=64 at 127 -> 128!)
+    for pos in range(100, 2 * PAGE_SIZE + 5):
+        kn = torch.randn((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        vn = torch.randn((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        qn = torch.randn((1, 1, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        dense.update(pos, kn, vn)
+        yd = dense.attend(qn, total_len=pos + 1, q_start_pos=pos, scale=scale)
+        ys = shadow.update_and_attend_decode(qn, kn, vn, pos=pos, scale=scale)
+        if pos in (100, 127, 128, 132):
+            rel = float((ys.float() - yd.float()).norm() / yd.float().norm().clamp_min(1e-6))
+            assert rel < 1e-3, (pos, rel)
+
+
+def test_shadow_kv_needle_in_haystack_retrieval():
+    _require_cuda()
+    from f4puli.shadow_kv import PAGE_SIZE, ShadowKVCache
+
+    torch.manual_seed(707)
+    total_len = 8192  # 128 pages of 64 tokens
+    needle_pos = 37 * PAGE_SIZE + 11  # page 37
+    scale = 1.0 / (128 ** 0.5)
+
+    shadow = ShadowKVCache(limit=total_len + 16, top_pages=8, sink_pages=1, recent_pages=1, device=DEVICE, pin_memory=True)
+    dense_bf16 = GlobalKVCache(limit=total_len + 16, dtype_mode="bf16", device=DEVICE, use_triton=False)
+
+    k_all = torch.randn((1, total_len, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.1
+    v_all = torch.randn((1, total_len, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.1
+    q_dir = F.normalize(torch.randn((128,), device=DEVICE, dtype=torch.float32), dim=0).to(torch.bfloat16)
+    # Use realistic strong logit (160 / sqrt(128) ~= 14.1 -> exp(14.1) >> 8192 noise tokens)
+    k_all[0, needle_pos, 0] = q_dir * 160.0
+    k_all[0, needle_pos, 1] = q_dir * 160.0
+    v_all[0, needle_pos, 0] = 3.0
+    v_all[0, needle_pos, 1] = -3.0
+
+    shadow.update(0, k_all, v_all)
+    dense_bf16.update(0, k_all, v_all)
+
+    qn = q_dir.view(1, 1, 1, 128).expand(1, 1, 32, 128).contiguous()
+    kn = torch.zeros((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16)
+    vn = torch.zeros((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16)
+    dense_bf16.update(total_len, kn, vn)
+
+    sel = shadow._select_pages(qn, num_full_pages=total_len // PAGE_SIZE)
+    assert 37 in sel.tolist(), f"Needle page 37 not selected: {sel.tolist()}"
+
+    ys = shadow.update_and_attend_decode(qn, kn, vn, pos=total_len, scale=scale)
+    yref = dense_bf16.attend(qn, total_len=total_len + 1, q_start_pos=total_len, scale=scale)
+    rel = float((ys.float() - yref.float()).norm() / yref.float().norm().clamp_min(1e-6))
+    assert rel < 0.05, rel

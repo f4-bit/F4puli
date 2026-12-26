@@ -336,4 +336,25 @@ Cambios principales:
 | **64K** | `N=0, head=GPU, int4-asym` (`32` decode) | **`7.022 / 7.174 GB`** | `1,601.9` | **`147.83`** | **`17.71`** (`56.5 ms/tok`) |
 | **256K** | `N=14, head_chunk=16K, fp8` (`32` decode) | **`6.576 / 6.818 GB`** | `4,488.9` | `121.10` | **`4.96`** (`201.6 ms/tok`) |
 
-- **Conclusión honesta (Camino A → Camino B):** aunque `mlp.gate_proj` aislado aceleró `+27.5%`, en el grafo completo de 52 capas el impacto end-to-end es marginal (`18.45 → 18.49 tok/s`, `17.66 → 17.71 tok/s`) porque el resto del paso está acotado por `fused_rot_d_512_q16`, `RMSNorm`/atención, `lm_head` y el bus GDDR6. El salto real para `256K` y `4K–64K` está en **Camino B (`ShadowKV / Quest`)** y **Camino C (`Self-Speculative`)**.
+- **Conclusión honesta (Camino A → Camino B):** aunque `mlp.gate_proj` aislado aceleró `+27.5%`, en el grafo completo de 52 capas el impacto end-to-end fue marginal (`18.45 → 18.49 tok/s`, `17.66 → 17.71 tok/s`) porque el resto del paso está acotado por `fused_rot_d_512_q16`, `RMSNorm`/atención, `lm_head` y el bus GDDR6. El salto real para `256K` y `4K–64K` está en **Camino B (`ShadowKV / Quest`)** y **Camino C (`Self-Speculative`)**.
+
+---
+
+## 14. Milestone 12 (Camino B) — **`ShadowKV / Quest`: `512K` tokens a `14.07 tok/s` en 8 GB VRAM!**
+
+Cambio de paradigma: en lugar de guardar el KV global en VRAM y expulsar capas/`lm_head` a PCIe (`1,550 MB/tok`), **`--kv-mode shadow`** mantiene **las 52 capas + `lm_head` 100% residentes en VRAM (`6.53 GB`)** y mueve el KV global FP8 a RAM, conservando en VRAM solo **Quest `k_min`/`k_max` landmarks por página de 64 tokens** (`~27.3 MB` @256K, `~54.5 MB` @512K) + un único pool de staging compartido.
+
+- **Módulos:** [shadow_kv.py](file:///c:/Users/fabia/F4puli/f4puli/shadow_kv.py) (`ShadowStagingPool`, `ShadowKVCache`) y `ShadowDecodeGraphRunner` (**14 mini-grafos CUDA segmentados** entre las 13 capas globales) en [cuda_graph.py](file:///c:/Users/fabia/F4puli/f4puli/cuda_graph.py).
+- **Tests GPU:** `pytest tests/test_f4puli.py -v` -> **35/35 PASSED** (`5.12s`), incluyendo paridad exacta FP8 en contexto corto y *Needle-in-a-Haystack* (`8,192` tokens, `top_pages=8`, selecciona la página exacta `37` con `rel_err < 0.05`).
+- **Paridad real (64 tokens greedy, contexto corto `165` tokens):** `26/64` exacta frente a `dense fp8` (primer desempate en posición 23: `1509` vs `11341`, por diferencia menor BF16/Split-K entre `flash_kv_attend` eager y `flash_kv_attend_decode_dyn`; texto coherente).
+
+### Benchmarks reales `131K → 512K` en 8 GB VRAM (`N=0, head=GPU, --kv-mode shadow --cuda-graph`)
+
+| Contexto | `top_pages` | VRAM Pico (`alloc` / `res.`) | `RSS` (MiB) | **Prefill (`tok/s`)** | **Decode (`tok/s`)** | Speedup vs M2 |
+|---:|---:|---:|---:|---:|---:|---:|
+| **131K (`131,072`)** | `64` | **`6.768 / 6.914 GB`** | `2,520.0` | **`164.55`** | **`10.71`** (`93.4 ms/tok`) | **`11.5×`** vs M2 @131K |
+| **256K (`262,144`)** | `64` | **`6.782 / 6.977 GB`** | `3,317.2` | **`162.37`** | **`13.65`** (`73.3 ms/tok`) | **`24.8×`** vs M2 @256K (`0.55`) |
+| **256K (`262,144`)** | `32` | **`6.780 / 6.977 GB`** | `3,361.7` | **`163.05`** | **`11.97`** (`83.5 ms/tok`) | **`21.8×`** vs M2 @256K |
+| **512K (`524,288`)** | `64` | **`6.837 / 7.040 GB`** | **`5,012.8`** | **`161.87`** | **`14.07`** (`71.1 ms/tok`) | **Nuevo techo: medio millón de tokens!** |
+
+- **Resultado histórico:** **`512K` (`524,288` tokens)** corre en **`6.84 GB` alloc (`7.04 GB` res.)** y **`4.90 GB` RSS** a **`14.07 tok/s` decode / `161.87 tok/s` prefill** — **más rápido que `131K` denso (`10.46 tok/s`)** y **`25.6×` más rápido que M2 en `256K` (`0.55 tok/s`)**.

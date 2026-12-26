@@ -271,6 +271,8 @@ class OptimizedStream:
         mods: dict,
         kv_dtype: str = "fp8",
         kv_chunk_size: int = 4096,
+        kv_mode: str = "dense",
+        shadow_top_pages: int = 64,
         fast_kernels: bool = True,
         device: str = "cuda",
     ):
@@ -281,8 +283,11 @@ class OptimizedStream:
         self.mods = mods
         self.kv_dtype = kv_dtype
         self.kv_chunk_size = kv_chunk_size
+        self.kv_mode = kv_mode
+        self.shadow_top_pages = int(shadow_top_pages)
         self.fast_kernels = fast_kernels
         self.device = device
+        self._shadow_pool = None
         self._apply_rope = mods["apply_rotary_pos_emb"]
         self._flash_fn = mods["fa"].Flash.apply
         if not 1 <= limit <= self.c.max_position_embeddings:
@@ -292,6 +297,32 @@ class OptimizedStream:
         self.global_cache: List[Optional[GlobalKVCache]] = [None] * len(model.layers)
         self._pending_tail: Optional[Tuple[torch.Tensor, List[Optional[Tuple[torch.Tensor, torch.Tensor]]], int]] = None
         self.at = 0
+
+    def _ensure_shadow_pool(self):
+        if self._shadow_pool is None:
+            from f4puli.shadow_kv import ShadowStagingPool
+
+            self._shadow_pool = ShadowStagingPool(
+                max_sel_pages=self.shadow_top_pages,
+                num_kv_heads=2,
+                head_dim=128,
+                device=self.device,
+                pin_memory=True,
+            )
+        return self._shadow_pool
+
+    def _make_shadow_cache(self):
+        from f4puli.shadow_kv import ShadowKVCache
+
+        return ShadowKVCache(
+            limit=self.end,
+            num_kv_heads=2,
+            head_dim=128,
+            top_pages=self.shadow_top_pages,
+            device=self.device,
+            pin_memory=True,
+            staging_pool=self._ensure_shadow_pool(),
+        )
 
     def _snapshot_local(self) -> List[Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         return list(self.local_cache)
@@ -363,24 +394,30 @@ class OptimizedStream:
                 else:
                     gcache = self.global_cache[i]
                     if gcache is None:
-                        gcache = GlobalKVCache(
-                            limit=self.end,
-                            num_kv_heads=2,
-                            head_dim=128,
-                            dtype_mode=self.kv_dtype,
-                            device=x.device.type if x.device.index is None else str(x.device),
-                            chunk_size=self.kv_chunk_size,
-                            use_triton=self.fast_kernels,
-                        )
+                        if self.kv_mode == "shadow":
+                            gcache = self._make_shadow_cache()
+                        else:
+                            gcache = GlobalKVCache(
+                                limit=self.end,
+                                num_kv_heads=2,
+                                head_dim=128,
+                                dtype_mode=self.kv_dtype,
+                                device=x.device.type if x.device.index is None else str(x.device),
+                                chunk_size=self.kv_chunk_size,
+                                use_triton=self.fast_kernels,
+                            )
                         self.global_cache[i] = gcache
-                    gcache.update(self.at, k, v)
-                    y = gcache.attend(
-                        q,
-                        total_len=self.at + size,
-                        q_start_pos=self.at,
-                        scale=a.scaling,
-                        flash_fn=self._flash_fn,
-                    )
+                    if self.kv_mode == "shadow" and size == 1:
+                        y = gcache.update_and_attend_decode(q, k, v, pos=self.at, scale=a.scaling)
+                    else:
+                        gcache.update(self.at, k, v)
+                        y = gcache.attend(
+                            q,
+                            total_len=self.at + size,
+                            q_start_pos=self.at,
+                            scale=a.scaling,
+                            flash_fn=self._flash_fn,
+                        )
 
                 y = y.reshape(1, size, -1)
                 x = x + b.post_attention_layernorm(a.o_proj(y * torch.sigmoid(a.gate_proj(h))))
@@ -395,15 +432,18 @@ class OptimizedStream:
         """Allocate and fill all 13 global KV caches to fill_len for stress benchmarking."""
         for i in range(len(self.model.layers)):
             if self.c.layer_types[i] == "full_attention":
-                gcache = GlobalKVCache(
-                    limit=self.end,
-                    num_kv_heads=2,
-                    head_dim=128,
-                    dtype_mode=self.kv_dtype,
-                    device=self.device,
-                    chunk_size=self.kv_chunk_size,
-                    use_triton=self.fast_kernels,
-                )
+                if self.kv_mode == "shadow":
+                    gcache = self._make_shadow_cache()
+                else:
+                    gcache = GlobalKVCache(
+                        limit=self.end,
+                        num_kv_heads=2,
+                        head_dim=128,
+                        dtype_mode=self.kv_dtype,
+                        device=self.device,
+                        chunk_size=self.kv_chunk_size,
+                        use_triton=self.fast_kernels,
+                    )
                 gcache.fill_synthetic(fill_len, seed=100 + i)
                 self.global_cache[i] = gcache
         self.at = fill_len
@@ -530,6 +570,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--head-chunk-size", type=int, default=32768)
     ap.add_argument("--offload-layers", type=int, default=8)
     ap.add_argument("--kv-dtype", choices=["bf16", "int8", "fp8", "int4"], default="fp8")
+    ap.add_argument("--kv-mode", choices=["dense", "shadow"], default="dense", help="dense (VRAM) or shadow (RAM KV + Quest VRAM landmarks)")
+    ap.add_argument("--shadow-top-pages", type=int, default=64, help="Top-K 64-token pages fetched per global layer in --kv-mode shadow")
     ap.add_argument("--kv-chunk-size", type=int, default=4096)
     ap.add_argument("--no-pin-memory", action="store_true")
     ap.add_argument("--fast-kernels", dest="fast_kernels", action="store_true", default=True)
@@ -614,6 +656,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             mods,
             kv_dtype=a.kv_dtype,
             kv_chunk_size=a.kv_chunk_size,
+            kv_mode=a.kv_mode,
+            shadow_top_pages=a.shadow_top_pages,
             fast_kernels=a.fast_kernels,
         )
         if fill_len > 0:
@@ -625,18 +669,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         h = stream._step(syn_ids)
         torch.cuda.synchronize()
         prefill_s = time.perf_counter() - tp
-        # Real decode loop (use full or partial static CUDA Graph)
+        # Real decode loop (full/partial CUDA Graph or 14-segment ShadowDecodeGraphRunner)
         use_graph = (
             a.cuda_graph
             and a.fast_kernels
-            and a.kv_dtype in ("fp8", "int8", "int4")
             and a.weight_format == "base3"
+            and (a.kv_mode == "shadow" or a.kv_dtype in ("fp8", "int8", "int4"))
         )
         if use_graph:
-            from f4puli.cuda_graph import DecodeGraphRunner
+            if a.kv_mode == "shadow":
+                from f4puli.cuda_graph import ShadowDecodeGraphRunner
 
-            tok = int(head(h)[0, 0].argmax())
-            graph_runner = DecodeGraphRunner(stream, device="cuda")
+                tok = int(head(h)[0, 0].argmax())
+                graph_runner = ShadowDecodeGraphRunner(stream, device="cuda")
+            else:
+                from f4puli.cuda_graph import DecodeGraphRunner
+
+                tok = int(head(h)[0, 0].argmax())
+                graph_runner = DecodeGraphRunner(stream, device="cuda")
             torch.cuda.synchronize()
             td = time.perf_counter()
             for j in range(1, n_decode):
@@ -657,6 +707,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "real_prefill_tokens": n_prefill,
             "real_decode_tokens": n_decode,
             "kv_dtype": a.kv_dtype,
+            "kv_mode": a.kv_mode,
+            "shadow_top_pages": a.shadow_top_pages if a.kv_mode == "shadow" else None,
             "offload_embedding": a.offload_embedding,
             "offload_head": a.offload_head,
             "offload_layers": a.offload_layers,
@@ -695,7 +747,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     count = min(a.max_tokens, free)
 
     stream = OptimizedStream(
-        model, head, streamer, limit, mods, kv_dtype=a.kv_dtype, kv_chunk_size=a.kv_chunk_size
+        model,
+        head,
+        streamer,
+        limit,
+        mods,
+        kv_dtype=a.kv_dtype,
+        kv_chunk_size=a.kv_chunk_size,
+        kv_mode=a.kv_mode,
+        shadow_top_pages=a.shadow_top_pages,
+        fast_kernels=a.fast_kernels,
     )
     tg = time.perf_counter()
     if a.speculative == "ngram":
@@ -715,11 +776,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             a.cuda_graph
             and a.no_recover
             and a.fast_kernels
-            and a.kv_dtype in ("fp8", "int8", "int4")
             and a.weight_format == "base3"
+            and (a.kv_mode == "shadow" or a.kv_dtype in ("fp8", "int8", "int4"))
         )
         if use_graph_gen:
-            from f4puli.cuda_graph import DecodeGraphRunner
+            if a.kv_mode == "shadow":
+                from f4puli.cuda_graph import ShadowDecodeGraphRunner
+
+                graph_cls = ShadowDecodeGraphRunner
+            else:
+                from f4puli.cuda_graph import DecodeGraphRunner
+
+                graph_cls = DecodeGraphRunner
 
             h = None
             for x in ids.split(a.prefill, dim=1):
@@ -730,7 +798,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if tok not in (200001, 200008):
                 tokens.append(tok)
                 if len(tokens) < count:
-                    graph_runner = DecodeGraphRunner(stream, device="cuda")
+                    graph_runner = graph_cls(stream, device="cuda")
                     while len(tokens) < count:
                         tok = graph_runner.step(tok, stream.at)
                         if tok in (200001, 200008):

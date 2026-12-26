@@ -30,7 +30,8 @@ Guía técnica de las optimizaciones implementadas y evaluadas en **`LoyalAI/Loy
 | **Speculative Decoding N-gram (Prompt Lookup)** | `f4puli/speculative.py` | **`0 B` extra** | **`1.85 tok/step`** (`67.7%` acept.) en código | `95/96` (tie-break BF16) |
 | **CUDA Graphs completos y parciales** | `f4puli/cuda_graph.py` | **`0 B` extra** | **`18.45 tok/s` @4K** (`N=0`), **`5.10 tok/s` @256K** (`N=14, fp8`) | **64/64 exacta** |
 | **Ring-Buffer Local KV (`LocalRingKVCache`)** | `f4puli/local_kv.py` | **`0 B` extra** | Cero `torch.cat`/`.clone()` en decode | **64/64 exacta** |
-| **Global KV Cache `int4` asimétrico min-max g32** | `f4puli/flash_kv.py`, `f4puli/kv_cache.py` | **`−0.68 GB` @256K** (`1.77 → 1.09 GB`) | **`17.66` @64K**, **`10.46` @131K**, **`6.08` @256K** | **64/64 exacta** vs `fp8` |
+| **Global KV Cache `int4` asimétrico min-max g32** | `f4puli/flash_kv.py`, `f4puli/kv_cache.py` | **`−0.68 GB` @256K** (`1.77 → 1.09 GB`) | **`17.71` @64K**, **`10.46` @131K**, **`6.08` @256K** | **64/64 exacta** vs `fp8` |
+| **`ShadowKV / Quest` (KV en RAM + landmarks VRAM)** | `f4puli/shadow_kv.py`, `f4puli/cuda_graph.py` | **`−1.74 GB` @256K** (todo `N=0` en VRAM) | **`13.65` @256K**, **`14.07 tok/s` @512K** | *Needle* OK (`rel < 0.05`); `26/64` vs `dense` |
 
 ---
 

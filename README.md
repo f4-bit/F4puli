@@ -44,10 +44,10 @@ Laboratorio de investigación open source para ejecutar **`LoyalAI/Loyal-Puli-1.
 
 - `README.md`: Contexto, restricciones medidas, hoja de ruta y análisis de alternativas.
 - `docs/audit.md`: Auditoría verificada (`archivo:linea`) del runner y configuración de `LoyalAI/Loyal-Puli-1.5-30B`.
-- `docs/benchmarks.md`: Resultados verificados de paridad, escalado 16K–256K y evolución **M2 → M10 (`2.04 → 18.45 tok/s` @4K, `0.93 → 10.46 tok/s` @131K, `0.55 → 6.08 tok/s` @256K)**.
+- `docs/benchmarks.md`: Resultados verificados de paridad, escalado 16K–512K y evolución **M2 → M12 (`2.04 → 18.49 tok/s` @4K, `0.55 → 13.65 tok/s` @256K, `14.07 tok/s` @512K)**.
 - `docs/optimization_techniques.md`: Análisis técnico y hoja de ruta lossless (CUDA Graphs, fusión, Self-Speculative, Prefix Caching, KIVI, ShadowKV/Quest/InfLLM, async head prefetch).
-- `f4puli/` y `run.py`: Runner CUDA optimizado (`--memory-plan`, offloading asíncrono, `ChunkedHead`, `GlobalKVCache` FP8/INT8/INT4/BF16, `LocalRingKVCache`, `flash_kv.py`, `cuda_kernels.py`, `cuda_graph.py` completo/parcial y `speculative.py`).
-- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`33/33 PASSED`).
+- `f4puli/` y `run.py`: Runner CUDA optimizado (`--memory-plan`, offloading asíncrono, `ChunkedHead`, `GlobalKVCache` FP8/INT8/INT4/BF16, `LocalRingKVCache`, `ShadowKVCache`, `flash_kv.py`, `cuda_kernels.py`, `cuda_graph.py` completo/parcial/14-segmentos y `speculative.py`).
+- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`35/35 PASSED`).
 
 ## Uso rápido (WSL2 / Linux CUDA)
 
@@ -64,7 +64,10 @@ python run.py "Answer in one sentence. Why does ice float?" --strength low --max
 # 64K completo en 8 GB VRAM (N=0, head=GPU, KV int4 -> 17.84 tok/s decode, 6.99 GB alloc)
 python run.py --benchmark-context 65536 --offload-layers 0 --no-offload-head --kv-dtype int4 --cuda-graph
 
-# 256K en 8 GB VRAM (N=8, head chunked, KV int4 -> 6.44 tok/s decode, 6.38 GB alloc)
+# 512K (medio millón de tokens!) en 8 GB VRAM (ShadowKV/Quest -> 14.07 tok/s decode, 6.84 GB alloc)
+python run.py --benchmark-context 524288 --offload-layers 0 --no-offload-head --kv-mode shadow --shadow-top-pages 64 --cuda-graph
+
+# 256K en 8 GB VRAM denso (N=8, head chunked, KV int4 -> 6.08 tok/s decode, 6.54 GB alloc, 64/64 exacta)
 python run.py "Answer in one sentence. Why does ice float?" --strength low --max-tokens 128 --max-context 262144 --offload-layers 8 --head-chunk-size 16384 --kv-dtype int4 --no-recover
 
 # 256K alta fidelidad en 8 GB VRAM (N=14, head chunked, KV fp8 -> 5.10 tok/s decode, 6.52 GB alloc)
@@ -78,7 +81,10 @@ python run.py "Answer in one sentence. Why does ice float?" --strength low --max
   - **`64K` (`N=0, head=GPU, int4`):** **`7.022 GB` alloc**, **`147.8 tok/s` encode**, **`17.71 tok/s` decode** (`64/64` exacta vs `fp8`).
   - **`131K` (`N=0, head_chunk=32K, int4`):** **`6.786 GB` alloc**, **`123.1 tok/s` encode**, **`10.46 tok/s` decode** (**`+13.0%`** vs M9 `9.26 tok/s`).
   - **`256K` (`N=8, head_chunk=16K, int4`):** **`6.543 GB` alloc**, **`88.4 tok/s` encode**, **`6.08 tok/s` decode** (**`11.1×`** vs M2 `0.55 tok/s`, **`−1.01 GB`**, `64/64` exacta vs `fp8`).
-  - **`256K` (`N=14, head_chunk=16K, fp8`):** **`6.576 GB` alloc**, **`121.3 tok/s` encode**, **`4.95 tok/s` decode** (`64/64` exacta).
+  - **`256K` (`N=14, head_chunk=16K, fp8`):** **`6.576 GB` alloc**, **`121.1 tok/s` encode**, **`4.96 tok/s` decode** (`64/64` exacta).
+- **Contexto ultra-largo sparse (`M12`, `ShadowKV / Quest` — 52 capas + `lm_head` 100% en VRAM):**
+  - **`256K` (`top_pages=64`):** **`6.782 / 6.977 GB`**, **`3.24 GB` RSS**, **`162.4 tok/s` encode**, **`13.65 tok/s` decode** (**`24.8×`** vs M2 `0.55 tok/s`).
+  - **`512K` (`top_pages=64`):** **`6.837 / 7.040 GB`**, **`4.90 GB` RSS**, **`161.9 tok/s` encode**, **`14.07 tok/s` decode** (**medio millón de tokens en 8 GB VRAM!**).
 - **`base-3 + dp4a` (`0 B` extra VRAM):** `s_b3[256]` `uint64_t` funnel-shift LUT en SRAM lleva `mlp.gate_proj` a **`0.234 ms` (`126.9 GB/s`, `9.2×` vs Triton orig.)**.
 - **`2-bit + dp4a` (12–16 GB VRAM):** `mlp.down_proj` alcanza **`0.142 ms` (`256.6 GB/s`, `100%` BW GDDR6, `11.0×` vs Triton orig.)** con **`64/64` paridad exacta**.
 

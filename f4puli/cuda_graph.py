@@ -200,3 +200,184 @@ class DecodeGraphRunner:
         tok = int(self.head(h_out)[0, 0].argmax())
         self.stream.at = pos + 1
         return tok
+
+
+class ShadowDecodeGraphRunner:
+    """14 segmented CUDA Graphs spanning the 13 global ShadowKVCache layers (N=0, head=GPU).
+
+    Keeps all 52 layers + lm_head resident in 8 GB VRAM while fetching only Top-K Quest
+    pages from host RAM at the 13 full_attention boundaries.
+    """
+
+    def __init__(self, stream, device: str = "cuda"):
+        self.stream = stream
+        self.model = stream.model
+        self.head = stream.head
+        self.c = stream.c
+        self.device = device
+        self._apply_rope = stream.mods["apply_rotary_pos_emb"]
+
+        num_layers = len(self.model.layers)
+        if stream.streamer.offloaded_indices or isinstance(self.head, ChunkedHead):
+            raise ValueError("ShadowDecodeGraphRunner requires offload_layers == 0 and head on GPU")
+
+        self.global_indices: List[int] = [
+            i for i in range(num_layers) if self.c.layer_types[i] == "full_attention"
+        ]
+        # Ensure all 13 ShadowKVCache instances exist before capture
+        stream._ensure_shadow_pool()
+        for g in self.global_indices:
+            if stream.global_cache[g] is None:
+                stream.global_cache[g] = stream._make_shadow_cache()
+
+        # Migrate 39 local layers to static ring buffers
+        self.ring_caches: List[Optional[LocalRingKVCache]] = [None] * num_layers
+        for i in range(num_layers):
+            if self.c.layer_types[i] == "sliding_attention":
+                rc = LocalRingKVCache(window=self.c.sliding_window - 1, num_kv_heads=2, head_dim=128, device=device)
+                past = stream.local_cache[i]
+                if past is not None:
+                    rc.sync_from_linear(past[0], past[1], next_pos=stream.at)
+                self.ring_caches[i] = rc
+        stream.local_cache = [None] * num_layers
+        torch.cuda.empty_cache()
+
+        # Shared static buffers across the 14 graph segments
+        self.static_x = torch.empty((1, 1, self.c.hidden_size), dtype=torch.bfloat16, device=device)
+        self.static_h = torch.empty((1, 1, self.c.hidden_size), dtype=torch.bfloat16, device=device)
+        self.static_cos = torch.empty((1, 1, self.c.head_dim), dtype=torch.bfloat16, device=device)
+        self.static_sin = torch.empty((1, 1, self.c.head_dim), dtype=torch.bfloat16, device=device)
+        self.static_pos = torch.zeros((1,), dtype=torch.int32, device=device)
+        self.static_pos_2d = self.static_pos.view(1, 1)
+        self.static_q = torch.empty((1, 1, 32, 128), dtype=torch.bfloat16, device=device)
+        self.static_k = torch.empty((1, 1, 2, 128), dtype=torch.bfloat16, device=device)
+        self.static_v = torch.empty((1, 1, 2, 128), dtype=torch.bfloat16, device=device)
+        self.static_attn_out = torch.empty((1, 1, 32, 128), dtype=torch.bfloat16, device=device)
+        self.static_next_tok = torch.empty((1,), dtype=torch.int64, device=device)
+        self._tok_buf = torch.empty((1, 1), dtype=torch.long, device=device)
+
+        self.graphs: List[torch.cuda.CUDAGraph] = []
+        self._captured_at = stream.at
+        self._capture_all()
+
+    def _run_local_layer(self, i: int, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        b = self.model.layers[i]
+        a = b.self_attn
+        h = b.input_layernorm(x)
+        q = a.q_proj(h).view(1, 1, 32, 128).transpose(1, 2)
+        k = a.k_proj(h).view(1, 1, 2, 128).transpose(1, 2)
+        v = a.v_proj(h).view(1, 1, 2, 128)
+        q = a.qk_norm(q) * a.qk_scale_factor
+        k = a.qk_norm(k)
+        if self.c.layer_rope_theta[i]:
+            q, k = self._apply_rope(q, k, cos, sin)
+        k = k.transpose(1, 2).contiguous()
+        q = q.transpose(1, 2).contiguous()
+
+        rc = self.ring_caches[i]
+        assert rc is not None
+        rc.write_decode_dyn(self.static_pos, k, v)
+        y = rc.attend_decode_dyn(q, self.static_pos, scale=a.scaling, out=self.static_attn_out)
+        y = y.reshape(1, 1, -1)
+        x = x + b.post_attention_layernorm(a.o_proj(y * torch.sigmoid(a.gate_proj(h))))
+        x = x + b.post_feedforward_layernorm(b.mlp(b.pre_feedforward_layernorm(x)))
+        return x
+
+    def _run_global_pre(self, g: int, x: torch.Tensor) -> None:
+        b = self.model.layers[g]
+        a = b.self_attn
+        h = b.input_layernorm(x)
+        q = a.q_proj(h).view(1, 1, 32, 128).transpose(1, 2)
+        k = a.k_proj(h).view(1, 1, 2, 128).transpose(1, 2)
+        v = a.v_proj(h).view(1, 1, 2, 128)
+        q = a.qk_norm(q) * a.qk_scale_factor
+        k = a.qk_norm(k)
+        # All 13 full_attention layers in Muse Glimmer are NoPE
+        self.static_h.copy_(h)
+        self.static_q.copy_(q.transpose(1, 2).contiguous())
+        self.static_k.copy_(k.transpose(1, 2).contiguous())
+        self.static_v.copy_(v)
+
+    def _run_global_post(self, g: int, x: torch.Tensor) -> torch.Tensor:
+        b = self.model.layers[g]
+        a = b.self_attn
+        y = self.static_attn_out.reshape(1, 1, -1)
+        x = x + b.post_attention_layernorm(a.o_proj(y * torch.sigmoid(a.gate_proj(self.static_h))))
+        x = x + b.post_feedforward_layernorm(b.mlp(b.pre_feedforward_layernorm(x)))
+        return x
+
+    def _segment_fn(self, seg_idx: int) -> None:
+        m = self.model
+        num_layers = len(m.layers)
+        if seg_idx == 0:
+            x = self.static_x
+            cos, sin = m.rotary_emb(x, self.static_pos_2d)
+            g0 = self.global_indices[0]
+            for i in range(0, g0):
+                x = self._run_local_layer(i, x, cos, sin)
+            self._run_global_pre(g0, x)
+            self.static_x.copy_(x)
+            self.static_cos.copy_(cos)
+            self.static_sin.copy_(sin)
+            return
+
+        prev_g = self.global_indices[seg_idx - 1]
+        x = self._run_global_post(prev_g, self.static_x)
+        if seg_idx == len(self.global_indices):
+            for i in range(prev_g + 1, num_layers):
+                x = self._run_local_layer(i, x, self.static_cos, self.static_sin)
+            h_out = m.norm(x)
+            logits = self.head(h_out)[0, 0]
+            self.static_next_tok.copy_(logits.argmax().view(1))
+            return
+
+        next_g = self.global_indices[seg_idx]
+        for i in range(prev_g + 1, next_g):
+            x = self._run_local_layer(i, x, self.static_cos, self.static_sin)
+        self._run_global_pre(next_g, x)
+        self.static_x.copy_(x)
+
+    @torch.inference_mode()
+    def _capture_all(self) -> None:
+        self.static_pos.fill_(self._captured_at)
+        self.static_x.zero_()
+        self.static_attn_out.zero_()
+        n_segs = len(self.global_indices) + 1
+
+        side = torch.cuda.Stream(device=self.device)
+        side.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(side):
+            for s in range(n_segs):
+                self._segment_fn(s)
+        torch.cuda.current_stream(self.device).wait_stream(side)
+
+        self.graphs = []
+        for s in range(n_segs):
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                self._segment_fn(s)
+            self.graphs.append(g)
+
+    @torch.inference_mode()
+    def step(self, token_id: int, pos: int) -> int:
+        self._tok_buf.fill_(token_id)
+        emb = self.model.embed_tokens(self._tok_buf)
+        self.static_x.copy_(emb)
+        self.static_pos.fill_(pos)
+
+        self.graphs[0].replay()
+        for s, g_idx in enumerate(self.global_indices):
+            scache = self.stream.global_cache[g_idx]
+            scale = self.model.layers[g_idx].self_attn.scaling
+            scache.update_and_attend_decode(
+                self.static_q,
+                self.static_k,
+                self.static_v,
+                pos=pos,
+                scale=scale,
+                out=self.static_attn_out,
+            )
+            self.graphs[s + 1].replay()
+
+        self.stream.at = pos + 1
+        return int(self.static_next_tok.item())
