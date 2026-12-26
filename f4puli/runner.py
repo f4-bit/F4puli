@@ -6,6 +6,7 @@ Based on Loyal Puli 1.5 by Loyal (https://loyal.ai/).
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
 import time
@@ -238,12 +239,28 @@ def load_model(
     offload_start = num_layers - offload_layers
     layer_cpu_dicts: Dict[int, Dict[str, torch.Tensor]] = {}
 
+    # Pre-group scales once (avoid 52 full dict scans)
+    scales_by_layer: List[Dict[str, torch.Tensor]] = [{} for _ in range(num_layers)]
+    for k_s, v_s in scales.items():
+        idx_s, rest = k_s.split(".", 1)
+        scales_by_layer[int(idx_s)][rest] = v_s
+
+    # Read layer-XX.st files in parallel on CPU (overlaps I/O, releases GIL in safetensors)
+    def _read_layer_cpu(i: int) -> Dict[str, torch.Tensor]:
+        d_cpu = load_file(str(model_dir / f"layer-{i:02}.st"), device="cpu")
+        d_cpu.update(scales_by_layer[i])
+        return d_cpu
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        loaded_cpu = list(pool.map(_read_layer_cpu, range(num_layers)))
+
     for i, b in enumerate(m.layers):
+        d_cpu = loaded_cpu[i]
         if i >= offload_start:
-            d_cpu = unpack_mod.layer(i, scales, "cpu")
             layer_cpu_dicts[i] = d_cpu
         else:
-            d_gpu = unpack_mod.layer(i, scales, device)
+            d_gpu = {k_t: v_t.to(device, non_blocking=False) for k_t, v_t in d_cpu.items()}
+            loaded_cpu[i] = None  # release host copy immediately
             for k, l in list(b.named_modules()):
                 if isinstance(l, nn.Linear):
                     b.set_submodule(

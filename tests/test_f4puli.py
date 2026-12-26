@@ -854,3 +854,106 @@ def test_global_kv_batch_dyn_cuda_graph(dtype_mode):
         ref = gc.attend(qn, total_len=pos + b_sz, q_start_pos=pos, scale=scale)
         rel = float((out_buf.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
         assert rel < 0.015, (dtype_mode, pos, rel)
+
+
+# --- PrefixSession & OpenAI server tests ---
+
+def test_prefix_session_append_hit_and_reset():
+    from f4puli.prefix_cache import PrefixSession
+
+    class _MockModel:
+        layers = [object()]
+
+    class _MockStream:
+        def __init__(self):
+            self.end = 128
+            self.at = 0
+            self.device = "cpu"
+            self.model = _MockModel()
+            self.local_cache = [None]
+            self.advanced_lens = []
+
+        def advance(self, ids):
+            self.advanced_lens.append(int(ids.shape[1]))
+            self.at += int(ids.shape[1])
+            return torch.tensor([[[self.at]]], dtype=torch.float32)
+
+        def _step(self, ids):
+            self.at += int(ids.shape[1])
+            return torch.tensor([[[self.at]]], dtype=torch.float32)
+
+    class _MockTok:
+        def apply_chat_template(self, messages, **kwargs):
+            return list(range(len(messages) * 5))
+
+        def decode(self, ids, skip_special_tokens=False):
+            return " ".join(str(x) for x in ids)
+
+    def _mock_head(h):
+        logits = torch.full((1, 1, 50), -10.0)
+        logits[0, 0, int(h[0, 0, 0].item()) % 40] = 10.0
+        return logits
+
+    sess = PrefixSession(_MockStream(), _MockTok(), _mock_head, use_cuda_graph=False)
+    hit0, delta0, is_hit0 = sess.prepare_prefill([1, 2, 3, 4])
+    assert (hit0, delta0, is_hit0) == (0, [1, 2, 3, 4], False)
+    sess.cached_ids = [1, 2, 3, 4]
+    hit1, delta1, is_hit1 = sess.prepare_prefill([1, 2, 3, 4, 5, 6])
+    assert (hit1, delta1, is_hit1) == (4, [5, 6], True)
+    hit2, delta2, is_hit2 = sess.prepare_prefill([1, 9, 3])
+    assert (hit2, delta2, is_hit2) == (0, [1, 9, 3], False)
+    assert sess.cached_ids == []
+
+
+def test_openai_server_health_models_and_streaming_sse():
+    import json
+    import threading
+    import urllib.request
+    from f4puli.server import create_server
+
+    class _FakeSession:
+        cached_ids = [1, 2, 3]
+
+        def generate_stream(self, messages, max_tokens=16, reasoning_effort="low"):
+            yield {"delta_text": "Hello", "token_id": 10, "finish_reason": None}
+            yield {"delta_text": " world", "token_id": 11, "finish_reason": None}
+            yield {
+                "delta_text": "",
+                "token_id": None,
+                "finish_reason": "stop",
+                "stats": {"prefix_hit": True, "cached_tokens": 3, "prompt_tokens": 5, "completion_tokens": 2, "ttft_ms": 1.0, "decode_tok_s": 50.0},
+            }
+
+    srv = create_server(_FakeSession(), "fast", host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        health = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/health").read())
+        assert health["status"] == "ok" and health["cached_tokens"] == 3
+        models = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models").read())
+        assert models["data"][0]["id"] == "loyal-puli-1.5-30b"
+
+        # Non-streaming JSON
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "hi"}], "stream": False}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        res = json.loads(urllib.request.urlopen(req).read())
+        assert res["choices"][0]["message"]["content"] == "Hello world"
+        assert res["f4puli_stats"]["prefix_hit"] is True
+
+        # Streaming SSE
+        req_s = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "hi"}], "stream": True}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        raw_sse = urllib.request.urlopen(req_s).read().decode("utf-8")
+        assert '"content": "Hello"' in raw_sse and '"content": " world"' in raw_sse and "data: [DONE]" in raw_sse
+    finally:
+        srv.shutdown()
+        srv.server_close()
