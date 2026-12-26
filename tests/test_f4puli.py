@@ -121,6 +121,15 @@ def test_chunked_head_non_divisible_vocab_parity():
     assert torch.allclose(y_chunked, y_ref, atol=1e-3, rtol=1e-3)
     assert int(y_chunked.argmax()) == int(y_ref.argmax())
 
+    # Validate async double-buffering via prefetch_first() across two consecutive passes
+    head.prefetch_first()
+    y_prefetched_1 = head(x)
+    head.prefetch_first()
+    y_prefetched_2 = head(x)
+    assert head.num_slots == 2
+    assert torch.allclose(y_prefetched_1, y_ref, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(y_prefetched_2, y_ref, atol=1e-3, rtol=1e-3)
+
 
 # --- GlobalKVCache tests ---
 

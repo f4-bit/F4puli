@@ -14,31 +14,38 @@ INT4_MAX = 7.0
 INT4_GROUP_SIZE = 32
 
 
-def _quantize_kv_int4(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Quantize [1, seq, kv_heads, head_dim] into group-32 INT4 (offset-8, packed even/odd uint8)."""
+def _quantize_kv_int4(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize [1, seq, kv_heads, head_dim] into asymmetric min-max group-32 INT4 (packed even/odd uint8)."""
     b, seq, h, d = x.shape
     num_groups = d // INT4_GROUP_SIZE
     xg = x.float().view(b, seq, h, num_groups, INT4_GROUP_SIZE)
-    absmax = xg.abs().amax(dim=-1, keepdim=True).clamp_(min=1e-6)
-    scale = (absmax / INT4_MAX).to(torch.bfloat16)
-    q_int = (xg / scale.float()).round().clamp(-8.0, 7.0) + 8.0
+    xmin = xg.amin(dim=-1, keepdim=True)
+    xmax = xg.amax(dim=-1, keepdim=True)
+    scale = ((xmax - xmin) / 15.0).clamp_(min=1e-6).to(torch.bfloat16)
+    zp = xmin.to(torch.bfloat16)
+    q_int = ((xg - zp.float()) / scale.float()).round().clamp(0.0, 15.0)
     q_u8 = q_int.to(torch.uint8).view(b, seq, h, d)
     even = q_u8[..., 0::2]
     odd = q_u8[..., 1::2]
     packed = even | (odd << 4)
-    return packed.contiguous(), scale.squeeze(-1).contiguous()
+    return packed.contiguous(), scale.squeeze(-1).contiguous(), zp.squeeze(-1).contiguous()
 
 
-def _dequantize_kv_int4(q_packed: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
+def _dequantize_kv_int4(
+    q_packed: torch.Tensor,
+    scale: torch.Tensor,
+    zp: torch.Tensor,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
     b, seq, h, half_d = q_packed.shape
     d = half_d * 2
     num_groups = d // INT4_GROUP_SIZE
-    lo = (q_packed & 0x0F).to(torch.float32) - 8.0
-    hi = ((q_packed >> 4) & 0x0F).to(torch.float32) - 8.0
+    lo = (q_packed & 0x0F).to(torch.float32)
+    hi = ((q_packed >> 4) & 0x0F).to(torch.float32)
     unpacked = torch.empty((b, seq, h, d), dtype=torch.float32, device=q_packed.device)
     unpacked[..., 0::2] = lo
     unpacked[..., 1::2] = hi
-    out = unpacked.view(b, seq, h, num_groups, INT4_GROUP_SIZE) * scale.float().unsqueeze(-1)
+    out = unpacked.view(b, seq, h, num_groups, INT4_GROUP_SIZE) * scale.float().unsqueeze(-1) + zp.float().unsqueeze(-1)
     return out.view(b, seq, h, d).to(out_dtype)
 
 
@@ -106,21 +113,30 @@ class GlobalKVCache:
             self.v = torch.empty(shape, dtype=torch.bfloat16, device=device)
             self.k_scale: Optional[torch.Tensor] = None
             self.v_scale: Optional[torch.Tensor] = None
+            self.k_min: Optional[torch.Tensor] = None
+            self.v_min: Optional[torch.Tensor] = None
         elif dtype_mode == "int4":
             self.k = torch.empty((1, self.limit, self.num_kv_heads, self.head_dim // 2), dtype=torch.uint8, device=device)
             self.v = torch.empty((1, self.limit, self.num_kv_heads, self.head_dim // 2), dtype=torch.uint8, device=device)
-            self.k_scale = torch.empty((1, self.limit, self.num_kv_heads, self.head_dim // INT4_GROUP_SIZE), dtype=torch.bfloat16, device=device)
-            self.v_scale = torch.empty((1, self.limit, self.num_kv_heads, self.head_dim // INT4_GROUP_SIZE), dtype=torch.bfloat16, device=device)
+            g_shape = (1, self.limit, self.num_kv_heads, self.head_dim // INT4_GROUP_SIZE)
+            self.k_scale = torch.empty(g_shape, dtype=torch.bfloat16, device=device)
+            self.v_scale = torch.empty(g_shape, dtype=torch.bfloat16, device=device)
+            self.k_min = torch.empty(g_shape, dtype=torch.bfloat16, device=device)
+            self.v_min = torch.empty(g_shape, dtype=torch.bfloat16, device=device)
         elif dtype_mode == "int8":
             self.k = torch.empty(shape, dtype=torch.int8, device=device)
             self.v = torch.empty(shape, dtype=torch.int8, device=device)
             self.k_scale = torch.empty(scale_shape, dtype=torch.bfloat16, device=device)
             self.v_scale = torch.empty(scale_shape, dtype=torch.bfloat16, device=device)
+            self.k_min = None
+            self.v_min = None
         else:
             self.k = torch.empty(shape, dtype=torch.float8_e4m3fn, device=device)
             self.v = torch.empty(shape, dtype=torch.float8_e4m3fn, device=device)
             self.k_scale = torch.empty(scale_shape, dtype=torch.bfloat16, device=device)
             self.v_scale = torch.empty(scale_shape, dtype=torch.bfloat16, device=device)
+            self.k_min = None
+            self.v_min = None
 
     def update(self, pos: int, k: torch.Tensor, v: torch.Tensor) -> None:
         size = k.shape[1]
@@ -130,12 +146,14 @@ class GlobalKVCache:
             self.k[:, pos : pos + size].copy_(k)
             self.v[:, pos : pos + size].copy_(v)
         elif self.dtype_mode == "int4":
-            kq, ks = _quantize_kv_int4(k)
-            vq, vs = _quantize_kv_int4(v)
+            kq, ks, km = _quantize_kv_int4(k)
+            vq, vs, vm = _quantize_kv_int4(v)
             self.k[:, pos : pos + size].copy_(kq)
             self.k_scale[:, pos : pos + size].copy_(ks)
+            self.k_min[:, pos : pos + size].copy_(km)
             self.v[:, pos : pos + size].copy_(vq)
             self.v_scale[:, pos : pos + size].copy_(vs)
+            self.v_min[:, pos : pos + size].copy_(vm)
         else:
             kq, ks = _quantize_kv(k, self.dtype_mode)
             vq, vs = _quantize_kv(v, self.dtype_mode)
@@ -218,8 +236,10 @@ class GlobalKVCache:
                     q,
                     self.k,
                     self.k_scale,
+                    self.k_min,
                     self.v,
                     self.v_scale,
+                    self.v_min,
                     total_len=total_len,
                     q_start_pos=q_start_pos,
                     scale=scale,
@@ -254,8 +274,12 @@ class GlobalKVCache:
                 break
 
             if self.dtype_mode == "int4":
-                k_chunk = _dequantize_kv_int4(self.k[:, c_start:c_end], self.k_scale[:, c_start:c_end], torch.float32)
-                v_chunk = _dequantize_kv_int4(self.v[:, c_start:c_end], self.v_scale[:, c_start:c_end], torch.float32)
+                k_chunk = _dequantize_kv_int4(
+                    self.k[:, c_start:c_end], self.k_scale[:, c_start:c_end], self.k_min[:, c_start:c_end], torch.float32
+                )
+                v_chunk = _dequantize_kv_int4(
+                    self.v[:, c_start:c_end], self.v_scale[:, c_start:c_end], self.v_min[:, c_start:c_end], torch.float32
+                )
             else:
                 k_chunk = _dequantize_kv(self.k[:, c_start:c_end], self.k_scale[:, c_start:c_end], torch.float32)
                 v_chunk = _dequantize_kv(self.v[:, c_start:c_end], self.v_scale[:, c_start:c_end], torch.float32)
@@ -291,7 +315,9 @@ class GlobalKVCache:
         if self.dtype_mode == "int4":
             from f4puli.flash_kv import flash_kv_write_decode_int4_dyn
 
-            flash_kv_write_decode_int4_dyn(pos_buf, k, v, self.k, self.k_scale, self.v, self.v_scale)
+            flash_kv_write_decode_int4_dyn(
+                pos_buf, k, v, self.k, self.k_scale, self.k_min, self.v, self.v_scale, self.v_min
+            )
             return
         if self.dtype_mode not in ("fp8", "int8"):
             raise ValueError("update_decode_dyn requires fp8, int8, or int4 kv cache")
@@ -318,8 +344,10 @@ class GlobalKVCache:
                 q,
                 self.k,
                 self.k_scale,
+                self.k_min,
                 self.v,
                 self.v_scale,
+                self.v_min,
                 pos_buf=pos_buf,
                 scale=scale,
                 num_splits=num_splits,

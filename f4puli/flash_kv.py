@@ -497,7 +497,7 @@ def flash_kv_attend_decode_dyn(
     return res
 
 
-# --- Group-32 INT4 packed global KV cache kernels (72 B/head/tensor) ---
+# --- Asymmetric min-max group-32 INT4 packed global KV cache kernels (80 B/head/tensor) ---
 
 @triton.jit
 def _global_kv_write_int4_dyn(
@@ -505,8 +505,10 @@ def _global_kv_write_int4_dyn(
     V_in,
     K_q,
     K_s,
+    K_m,
     V_q,
     V_s,
+    V_m,
     PosPtr,
     kv_s_l,
     kv_s_h,
@@ -514,7 +516,7 @@ def _global_kv_write_int4_dyn(
     s_s_h,
     s_s_g,
 ):
-    """Quantize one token of K/V [1, 1, num_kv_heads, 128] into group-32 INT4 (offset-8, packed uint8)."""
+    """Quantize one token of K/V [1, 1, num_kv_heads, 128] into asymmetric min-max group-32 INT4."""
     pos = tl.load(PosPtr)
     kv_h = tl.program_id(0)
     g32 = tl.program_id(1)
@@ -526,30 +528,28 @@ def _global_kv_write_int4_dyn(
     # K
     ke = tl.load(K_in + even_idx).to(tl.float32)
     ko = tl.load(K_in + odd_idx).to(tl.float32)
-    k_absmax = tl.maximum(
-        tl.maximum(tl.max(tl.abs(ke), axis=0), tl.max(tl.abs(ko), axis=0)),
-        1e-6,
-    )
-    k_scale = k_absmax / 7.0
-    ke_q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(ke / k_scale) + 8.0, 0.0), 15.0).to(tl.uint8)
-    ko_q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(ko / k_scale) + 8.0, 0.0), 15.0).to(tl.uint8)
+    k_min = tl.minimum(tl.min(ke, axis=0), tl.min(ko, axis=0))
+    k_max = tl.maximum(tl.max(ke, axis=0), tl.max(ko, axis=0))
+    k_scale = tl.maximum((k_max - k_min) / 15.0, 1e-6)
+    ke_q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((ke - k_min) / k_scale), 0.0), 15.0).to(tl.uint8)
+    ko_q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((ko - k_min) / k_scale), 0.0), 15.0).to(tl.uint8)
     k_byte = ke_q | (ko_q << 4)
     tl.store(K_q + pos * kv_s_l + kv_h * kv_s_h + g32 * 16 + offs_p, k_byte)
     tl.store(K_s + pos * s_s_l + kv_h * s_s_h + g32 * s_s_g, k_scale.to(tl.bfloat16))
+    tl.store(K_m + pos * s_s_l + kv_h * s_s_h + g32 * s_s_g, k_min.to(tl.bfloat16))
 
     # V
     ve = tl.load(V_in + even_idx).to(tl.float32)
     vo = tl.load(V_in + odd_idx).to(tl.float32)
-    v_absmax = tl.maximum(
-        tl.maximum(tl.max(tl.abs(ve), axis=0), tl.max(tl.abs(vo), axis=0)),
-        1e-6,
-    )
-    v_scale = v_absmax / 7.0
-    ve_q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(ve / v_scale) + 8.0, 0.0), 15.0).to(tl.uint8)
-    vo_q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint(vo / v_scale) + 8.0, 0.0), 15.0).to(tl.uint8)
+    v_min = tl.minimum(tl.min(ve, axis=0), tl.min(vo, axis=0))
+    v_max = tl.maximum(tl.max(ve, axis=0), tl.max(vo, axis=0))
+    v_scale = tl.maximum((v_max - v_min) / 15.0, 1e-6)
+    ve_q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((ve - v_min) / v_scale), 0.0), 15.0).to(tl.uint8)
+    vo_q = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((vo - v_min) / v_scale), 0.0), 15.0).to(tl.uint8)
     v_byte = ve_q | (vo_q << 4)
     tl.store(V_q + pos * kv_s_l + kv_h * kv_s_h + g32 * 16 + offs_p, v_byte)
     tl.store(V_s + pos * s_s_l + kv_h * s_s_h + g32 * s_s_g, v_scale.to(tl.bfloat16))
+    tl.store(V_m + pos * s_s_l + kv_h * s_s_h + g32 * s_s_g, v_min.to(tl.bfloat16))
 
 
 @triton.jit
@@ -557,8 +557,10 @@ def _flash_kv_decode_splitk_int4_dyn(
     Q,
     K,
     KS,
+    KM,
     V,
     VS,
+    VM,
     OutM,
     OutL,
     OutAcc,
@@ -582,7 +584,7 @@ def _flash_kv_decode_splitk_int4_dyn(
     HALF_DIM: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    """CUDA-Graph-safe Split-K FlashDecoding for group-32 packed INT4 KV cache."""
+    """CUDA-Graph-safe Split-K FlashDecoding for asymmetric min-max group-32 packed INT4 KV cache."""
     kv_h = tl.program_id(0)
     split_id = tl.program_id(1)
     total_len = tl.load(PosPtr) + 1
@@ -611,11 +613,12 @@ def _flash_kv_decode_splitk_int4_dyn(
             n_mask = n_idx < split_end
 
             k_ptrs = K + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_hd[None, :] * kv_s_d
-            ks_ptrs = KS + n_idx[:, None] * s_s_l + kv_h * s_s_h + grp_idx[None, :] * s_s_g
+            s_off = n_idx[:, None] * s_s_l + kv_h * s_s_h + grp_idx[None, :] * s_s_g
             kb = tl.load(k_ptrs, mask=n_mask[:, None], other=0)
-            ks = tl.load(ks_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
-            k_lo = (((kb & 0x0F).to(tl.float32) - 8.0) * ks).to(tl.bfloat16)
-            k_hi = ((((kb >> 4) & 0x0F).to(tl.float32) - 8.0) * ks).to(tl.bfloat16)
+            ks = tl.load(KS + s_off, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            km = tl.load(KM + s_off, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            k_lo = ((kb & 0x0F).to(tl.float32) * ks + km).to(tl.bfloat16)
+            k_hi = (((kb >> 4) & 0x0F).to(tl.float32) * ks + km).to(tl.bfloat16)
 
             scores = (tl.dot(q_even, tl.trans(k_lo)).to(tl.float32) + tl.dot(q_odd, tl.trans(k_hi)).to(tl.float32)) * scale
             scores = tl.where(n_mask[None, :], scores, -float("inf"))
@@ -626,11 +629,11 @@ def _flash_kv_decode_splitk_int4_dyn(
             p = tl.where(n_mask[None, :], tl.exp(scores - m_new[:, None]), 0.0).to(tl.bfloat16)
 
             v_ptrs = V + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_hd[None, :] * kv_s_d
-            vs_ptrs = VS + n_idx[:, None] * s_s_l + kv_h * s_s_h + grp_idx[None, :] * s_s_g
             vb = tl.load(v_ptrs, mask=n_mask[:, None], other=0)
-            vs = tl.load(vs_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
-            v_lo = (((vb & 0x0F).to(tl.float32) - 8.0) * vs).to(tl.bfloat16)
-            v_hi = ((((vb >> 4) & 0x0F).to(tl.float32) - 8.0) * vs).to(tl.bfloat16)
+            vs = tl.load(VS + s_off, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            vm = tl.load(VM + s_off, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            v_lo = ((vb & 0x0F).to(tl.float32) * vs + vm).to(tl.bfloat16)
+            v_hi = (((vb >> 4) & 0x0F).to(tl.float32) * vs + vm).to(tl.bfloat16)
 
             l = l * alpha + tl.sum(p.to(tl.float32), axis=1)
             acc_e = acc_e * alpha[:, None] + tl.dot(p, v_lo).to(tl.float32)
@@ -650,8 +653,10 @@ def _flash_kv_prefill_int4(
     Q,
     K,
     KS,
+    KM,
     V,
     VS,
+    VM,
     Out,
     q_len,
     total_len,
@@ -704,11 +709,12 @@ def _flash_kv_prefill_int4(
         n_mask = n_idx < total_len
 
         k_ptrs = K + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_hd[None, :] * kv_s_d
-        ks_ptrs = KS + n_idx[:, None] * s_s_l + kv_h * s_s_h + grp_idx[None, :] * s_s_g
+        s_off = n_idx[:, None] * s_s_l + kv_h * s_s_h + grp_idx[None, :] * s_s_g
         kb = tl.load(k_ptrs, mask=n_mask[:, None], other=0)
-        ks = tl.load(ks_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
-        k_lo = (((kb & 0x0F).to(tl.float32) - 8.0) * ks).to(tl.bfloat16)
-        k_hi = ((((kb >> 4) & 0x0F).to(tl.float32) - 8.0) * ks).to(tl.bfloat16)
+        ks = tl.load(KS + s_off, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        km = tl.load(KM + s_off, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        k_lo = ((kb & 0x0F).to(tl.float32) * ks + km).to(tl.bfloat16)
+        k_hi = (((kb >> 4) & 0x0F).to(tl.float32) * ks + km).to(tl.bfloat16)
 
         scores = (tl.dot(q_even, tl.trans(k_lo)).to(tl.float32) + tl.dot(q_odd, tl.trans(k_hi)).to(tl.float32)) * scale
         causal_mask = (n_idx[None, :] <= q_pos[:, None]) & n_mask[None, :]
@@ -720,11 +726,11 @@ def _flash_kv_prefill_int4(
         p = tl.where(causal_mask, tl.exp(scores - m_new[:, None]), 0.0).to(tl.bfloat16)
 
         v_ptrs = V + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_hd[None, :] * kv_s_d
-        vs_ptrs = VS + n_idx[:, None] * s_s_l + kv_h * s_s_h + grp_idx[None, :] * s_s_g
         vb = tl.load(v_ptrs, mask=n_mask[:, None], other=0)
-        vs = tl.load(vs_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
-        v_lo = (((vb & 0x0F).to(tl.float32) - 8.0) * vs).to(tl.bfloat16)
-        v_hi = ((((vb >> 4) & 0x0F).to(tl.float32) - 8.0) * vs).to(tl.bfloat16)
+        vs = tl.load(VS + s_off, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        vm = tl.load(VM + s_off, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        v_lo = ((vb & 0x0F).to(tl.float32) * vs + vm).to(tl.bfloat16)
+        v_hi = (((vb >> 4) & 0x0F).to(tl.float32) * vs + vm).to(tl.bfloat16)
 
         l = l * alpha + tl.sum(p.to(tl.float32), axis=1)
         acc_e = acc_e * alpha[:, None] + tl.dot(p, v_lo).to(tl.float32)
@@ -745,16 +751,20 @@ def flash_kv_write_decode_int4_dyn(
     v_in: torch.Tensor,
     k_q: torch.Tensor,
     k_s: torch.Tensor,
+    k_m: torch.Tensor,
     v_q: torch.Tensor,
     v_s: torch.Tensor,
+    v_m: torch.Tensor,
 ) -> None:
     _global_kv_write_int4_dyn[(int(k_q.shape[2]), 4)](
         k_in,
         v_in,
         k_q,
         k_s,
+        k_m,
         v_q,
         v_s,
+        v_m,
         pos_buf,
         k_q.stride(1),
         k_q.stride(2),
@@ -769,8 +779,10 @@ def flash_kv_attend_decode_int4_dyn(
     q: torch.Tensor,
     k_q: torch.Tensor,
     k_s: torch.Tensor,
+    k_m: torch.Tensor,
     v_q: torch.Tensor,
     v_s: torch.Tensor,
+    v_m: torch.Tensor,
     pos_buf: torch.Tensor,
     scale: float,
     num_splits: int = 16,
@@ -794,8 +806,10 @@ def flash_kv_attend_decode_int4_dyn(
         q,
         k_q,
         k_s,
+        k_m,
         v_q,
         v_s,
+        v_m,
         out_m,
         out_l,
         out_acc,
@@ -829,8 +843,10 @@ def flash_kv_attend_int4(
     q: torch.Tensor,
     k_q: torch.Tensor,
     k_s: torch.Tensor,
+    k_m: torch.Tensor,
     v_q: torch.Tensor,
     v_s: torch.Tensor,
+    v_m: torch.Tensor,
     total_len: int,
     q_start_pos: int,
     scale: Optional[float] = None,
@@ -856,7 +872,7 @@ def flash_kv_attend_int4(
             num_splits = 64
         pos_buf = torch.tensor([total_len - 1], dtype=torch.int32, device=q.device)
         return flash_kv_attend_decode_int4_dyn(
-            q, k_q, k_s, v_q, v_s, pos_buf=pos_buf, scale=scale, num_splits=num_splits
+            q, k_q, k_s, k_m, v_q, v_s, v_m, pos_buf=pos_buf, scale=scale, num_splits=num_splits
         )
 
     block_m = 32
@@ -867,8 +883,10 @@ def flash_kv_attend_int4(
         q,
         k_q,
         k_s,
+        k_m,
         v_q,
         v_s,
+        v_m,
         out,
         q_len,
         total_len,

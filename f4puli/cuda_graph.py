@@ -167,6 +167,18 @@ class DecodeGraphRunner:
     @torch.inference_mode()
     def step(self, token_id: int, pos: int) -> int:
         assert self.graph is not None
+        num_layers = len(self.model.layers)
+        is_chunked_head = isinstance(self.head, ChunkedHead)
+
+        # Overlap PCIe prefetch with the resident CUDA Graph replay!
+        if not self.full_graph:
+            if self.resident_end < num_layers:
+                self.stream.streamer.prefetch(self.resident_end)
+                if self.resident_end + 1 < num_layers:
+                    self.stream.streamer.prefetch(self.resident_end + 1)
+            elif is_chunked_head:
+                self.head.prefetch_first()
+
         self._tok_buf.fill_(token_id)
         emb = self.model.embed_tokens(self._tok_buf)
         self.static_x.copy_(emb)
@@ -180,10 +192,11 @@ class DecodeGraphRunner:
         x = self.static_mid_x
         cos = self.static_cos
         sin = self.static_sin
-        num_layers = len(self.model.layers)
         for i in range(self.resident_end, num_layers):
             next_i = i + 1 if i + 1 < num_layers else None
             with self.stream.streamer.use(i, next_i):
+                if is_chunked_head and i == num_layers - 1:
+                    self.head.prefetch_first()
                 x = self._run_layer(i, x, cos, sin)
         h_out = self.model.norm(x)
         tok = int(self.head(h_out)[0, 0].argmax())

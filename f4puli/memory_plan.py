@@ -172,10 +172,10 @@ def compute_memory_plan(
     if kv_dtype == "bf16":
         vram_kv_global = num_global * 2 * elems_per_layer * 2
     elif kv_dtype == "int4":
-        # int4 group-32: 0.5 byte/element + 1 BF16 (2 byte) scale per 32 elements per (token, head)
+        # int4 asymmetric min-max group-32: 0.5 B/elem + 2 BF16 (scale + min = 4 B) per 32 elements
         data_bytes = elems_per_layer // 2
-        scales_per_layer = max_context * num_kv_heads * (head_dim // 32) * 2
-        vram_kv_global = num_global * 2 * (data_bytes + scales_per_layer)
+        meta_per_layer = max_context * num_kv_heads * (head_dim // 32) * 4
+        vram_kv_global = num_global * 2 * (data_bytes + meta_per_layer)
     else:
         # int8/fp8: 1 byte/element + 1 BF16 (2 byte) scale per (token, head)
         scales_per_layer = max_context * num_kv_heads * 2

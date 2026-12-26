@@ -64,10 +64,48 @@ class ChunkedHead(nn.Module):
         self.d_gpu = weights_cpu[f"{key}.d"].to(device)
         self.vocab_size = int(self.s_cpu.shape[0])
 
-        # Reusable GPU staging buffers for a single chunk
+        # Reusable GPU staging buffers with async double buffering
+        num_chunks = (self.vocab_size + self.chunk_size - 1) // self.chunk_size
+        self.num_slots = min(2, max(1, num_chunks))
         max_q_rows = min(self.chunk_size, self.vocab_size)
-        self._q_buf = torch.empty((max_q_rows, self.q_cpu.shape[1]), dtype=self.q_cpu.dtype, device=device)
-        self._s_buf = torch.empty((max_q_rows, self.s_cpu.shape[1]), dtype=self.s_cpu.dtype, device=device)
+        self._q_bufs: List[torch.Tensor] = [
+            torch.empty((max_q_rows, self.q_cpu.shape[1]), dtype=self.q_cpu.dtype, device=device)
+            for _ in range(self.num_slots)
+        ]
+        self._s_bufs: List[torch.Tensor] = [
+            torch.empty((max_q_rows, self.s_cpu.shape[1]), dtype=self.s_cpu.dtype, device=device)
+            for _ in range(self.num_slots)
+        ]
+        self.copy_stream: Optional[torch.cuda.Stream] = None
+        self.ready_events: List[torch.cuda.Event] = []
+        self.done_events: List[torch.cuda.Event] = []
+        if device.startswith("cuda") and torch.cuda.is_available():
+            self.copy_stream = torch.cuda.Stream(device=device)
+            self.ready_events = [torch.cuda.Event() for _ in range(self.num_slots)]
+            self.done_events = [torch.cuda.Event() for _ in range(self.num_slots)]
+        self._prefetched_first = False
+
+    def _copy_chunk(self, slot: int, start: int, end: int) -> None:
+        rows = end - start
+        q_gpu = self._q_bufs[slot][:rows]
+        s_gpu = self._s_bufs[slot][:rows]
+        if self.copy_stream is not None:
+            with torch.cuda.stream(self.copy_stream):
+                self.copy_stream.wait_event(self.done_events[slot])
+                q_gpu.copy_(self.q_cpu[start:end], non_blocking=True)
+                s_gpu.copy_(self.s_cpu[start:end], non_blocking=True)
+                self.ready_events[slot].record(self.copy_stream)
+        else:
+            q_gpu.copy_(self.q_cpu[start:end], non_blocking=False)
+            s_gpu.copy_(self.s_cpu[start:end], non_blocking=False)
+
+    def prefetch_first(self) -> None:
+        """Start async PCIe copy of chunk 0 into slot 0 (overlaps with prior GPU work)."""
+        if self._prefetched_first:
+            return
+        end0 = min(self.chunk_size, self.vocab_size)
+        self._copy_chunk(0, 0, end0)
+        self._prefetched_first = True
 
     @torch.inference_mode()
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -83,15 +121,39 @@ class ChunkedHead(nn.Module):
             from packed_ops import linear as linear_fn
         else:
             linear_fn = self.linear_fn
+
+        chunks = [
+            (start, min(start + self.chunk_size, self.vocab_size))
+            for start in range(0, self.vocab_size, self.chunk_size)
+        ]
         parts: List[torch.Tensor] = []
-        for start in range(0, self.vocab_size, self.chunk_size):
-            end = min(start + self.chunk_size, self.vocab_size)
+        cur_stream = torch.cuda.current_stream(self.device) if self.copy_stream is not None else None
+
+        for c, (start, end) in enumerate(chunks):
+            slot = c % self.num_slots
+            if c == 0:
+                if not self._prefetched_first:
+                    self._copy_chunk(0, start, end)
+                self._prefetched_first = False
+
+            if self.copy_stream is not None:
+                assert cur_stream is not None
+                cur_stream.wait_event(self.ready_events[slot])
+
+            if c + 1 < len(chunks):
+                nxt_start, nxt_end = chunks[c + 1]
+                nxt_slot = (slot + 1) % self.num_slots
+                self._copy_chunk(nxt_slot, nxt_start, nxt_end)
+
             rows = end - start
-            q_gpu = self._q_buf[:rows]
-            s_gpu = self._s_buf[:rows]
-            q_gpu.copy_(self.q_cpu[start:end], non_blocking=True)
-            s_gpu.copy_(self.s_cpu[start:end], non_blocking=True)
+            q_gpu = self._q_bufs[slot][:rows]
+            s_gpu = self._s_bufs[slot][:rows]
             parts.append(linear_fn(z, q_gpu, s_gpu, None, None))
+
+            if self.copy_stream is not None:
+                assert cur_stream is not None
+                self.done_events[slot].record(cur_stream)
+
         return torch.cat(parts, dim=-1)
 
 

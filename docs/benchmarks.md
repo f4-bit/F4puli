@@ -279,3 +279,32 @@ Para extender los beneficios de CUDA Graphs más allá de `N=0` (`4K–16K`) y r
 | **256K (`262,144`)** | `N=14, head_chunk=16K, fp8` | **`6.520 / 6.763 GB`** | **`4,488.6`** | **119.04** | **`5.10`** (`196.1 ms/tok`) | **9.27×** (`+35%` vs M7 `3.78`) |
 
 - **Hallazgo clave:** en `256K` con `fp8` (`N=14`), el CUDA Graph parcial sube el decode de `3.78 → 5.10 tok/s` (**`+35%`**) con la misma VRAM exacta (`6.520 GB`), rozando el límite físico de transferencia PCIe Gen4 x8 (`~5.3 tok/s`). Con **`--kv-dtype int4`**, `N` baja de `14` a **`8`**, subiendo **`256K` a `6.44 tok/s`**, dejando **`131K` en `N=0` (`9.26 tok/s`)** y metiendo **`64K` completo en GPU (`N=0, head=GPU` → `17.84 tok/s`)**.
+
+---
+
+## 12. Milestone 10 — **`ChunkedHead` async double-buffer + solape PCIe con CUDA Graph + KV `int4` asimétrico (`64/64` exacta!)**
+
+Cambios principales:
+- **`f4puli/offload.py` (`ChunkedHead`):** doble buffering asíncrono (`copy_stream` + `ready_events`/`done_events` por slot) y `prefetch_first()` para solapar el chunk 0 de `lm_head.st` con cómputo previo en GPU.
+- **`f4puli/cuda_graph.py` (`DecodeGraphRunner`):** antes de `graph.replay()`, precarga hasta 2 capas offloaded (`resident_end`, `resident_end+1`) — o chunk 0 de `ChunkedHead` cuando `N=0` (`131K`). En la última capa offloaded (`i=51`), precarga chunk 0 de `lm_head`.
+- **`f4puli/flash_kv.py` + `f4puli/kv_cache.py` + `f4puli/memory_plan.py`:** KV cache `int4` actualizado de simétrico (`[-8..7]`, `72 B/head`) a **asimétrico min-max grupo-32** (`[0..15]`, `scale + min` BF16, `80 B/head` → **`~1.09 GB` @256K**, aún **`−0.68 GB`** frente a `fp8`).
+- **Tests GPU:** `pytest tests/test_f4puli.py -v` -> **33/33 PASSED** (`12.47s`), incluyendo verificación de doble buffering en `ChunkedHead`.
+
+### Paridad greedy real (`64` tokens, prompt corto)
+- **Partial CUDA Graph (`N=8`, `head_chunk=16K`, `fp8`, async `ChunkedHead`):** **`64/64` exacta** (`5.390 GB` alloc / `5.543 GB` res.).
+- **KV `int4` asimétrico min-max (`N=0`, `head=GPU`):** **`64/64` exacta** frente a `fp8` (**mejora de `48/64` → `64/64` exacta!**).
+
+### Benchmarks reales `64K → 256K` en 8 GB VRAM (`base-3 + dp4a`, `--cuda-graph`, 512 prefill / 32 decode)
+
+| Contexto | Perfil | VRAM Pico (`alloc` / `res.`) | `RSS` (MiB) | **Prefill (`tok/s`)** | **Decode (`tok/s`)** | Δ vs M9 |
+|---:|---|---:|---:|---:|---:|---|
+| **64K (`65,536`)** | `N=0, head=GPU, int4-asym` | **`7.022 / 7.174 GB`** | **`1,641.7`** | `127.74` | **`17.66`** (`56.6 ms/tok`) | **`48/64 → 64/64` exacta** (`−1.0%` tok/s) |
+| **131K (`131,072`)** | `N=0, head_chunk=16K, int4-asym` | **`6.671 / 6.981 GB`** | **`2,690.2`** | `123.46` | **`10.00`** (`100.0 ms/tok`) | **`+8.0%`** vs M9 `9.26` |
+| **131K (`131,072`)** | `N=0, head_chunk=32K, int4-asym` | **`6.786 / 7.036 GB`** | **`2,689.7`** | `123.09` | **`10.46`** (`95.6 ms/tok`) | **`+13.0%`** vs M9 `9.26` |
+| **256K (`262,144`)** | `N=8, head_chunk=16K, int4-asym` | **`6.543 / 6.824 GB`** | **`3,754.3`** | `88.37` | **`6.08`** (`164.5 ms/tok`) | **`48/64 → 64/64` exacta** (`−0.36` tok/s) |
+| **256K (`262,144`)** | `N=14, head_chunk=16K, fp8` | **`6.576 / 6.818 GB`** | **`4,488.7`** | `121.31` | **`4.95`** (`202.0 ms/tok`) | `−2.9%` (contención PCIe) |
+
+- **Hallazgos clave:**
+  1. **Calidad:** `int4` asimétrico min-max alcanza **`64/64` paridad exacta** vs `fp8` en el prompt de prueba, eliminando la brecha de `48/64` de M9 a cambio de solo `+109 MB` @256K y `1` carga BF16 extra por grupo.
+  2. **Solape `ChunkedHead` en `N=0` (`131K`):** con el enlace PCIe libre durante `graph.replay()`, el prefetch asíncrono sube `131K` de `9.26` a **`10.00` (`16K`) / `10.46 tok/s` (`32K`, `+13.0%`)**.
+  3. **Contención PCIe en `N=14` (`256K`):** cuando el enlace PCIe Gen4 x8 ya está saturado por 14 capas offloaded, adelantar el `head` dentro de la capa `51` genera ligera contención (`5.10 → 4.95 tok/s`).

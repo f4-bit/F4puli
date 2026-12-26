@@ -20,7 +20,7 @@ Guía técnica de las optimizaciones implementadas y evaluadas en **`LoyalAI/Loy
 | Técnica | Módulo | Ahorro VRAM | Impacto en velocidad | Paridad verificada |
 |---|---|---:|---:|---|
 | Offload `embedding.st` a CPU | `f4puli/offload.py` | `−546 MB` | `< 1%` | **64/64 exacta** |
-| Streaming `head.st` por chunks de vocab | `f4puli/offload.py` | `−659 MB` | `−1.8` a `−2.1 tok/s` | **64/64 exacta** |
+| Streaming `head.st` por chunks (async double buffer) | `f4puli/offload.py` | `−600 MB` | **`+13.0%` @131K** (`9.26 → 10.46 tok/s`) | **64/64 exacta** |
 | Streaming asíncrono de últimas `N` capas (double buffer) | `f4puli/offload.py` | `−109 MB / capa` | `< 2%` hasta `N=14` (sin `dp4a`) | **64/64 exacta** |
 | **FlashDecoding Split-K FP8/INT8 (GQA 16:1)** | `f4puli/flash_kv.py` | `−1.6 GB` KV @256K + `−512 MB` workspace | **143.6×** en atención global @256K | **64/64 exacta** |
 | **Prefill chunked (2048 filas)** | `f4puli/fast_ops.py` | `−238 MB` pico temporal | `+1.5–2×` en prefill largo | **64/64 exacta** |
@@ -30,7 +30,7 @@ Guía técnica de las optimizaciones implementadas y evaluadas en **`LoyalAI/Loy
 | **Speculative Decoding N-gram (Prompt Lookup)** | `f4puli/speculative.py` | **`0 B` extra** | **`1.85 tok/step`** (`67.7%` acept.) en código | `95/96` (tie-break BF16) |
 | **CUDA Graphs completos y parciales** | `f4puli/cuda_graph.py` | **`0 B` extra** | **`18.45 tok/s` @4K** (`N=0`), **`5.10 tok/s` @256K** (`N=14, fp8`) | **64/64 exacta** |
 | **Ring-Buffer Local KV (`LocalRingKVCache`)** | `f4puli/local_kv.py` | **`0 B` extra** | Cero `torch.cat`/`.clone()` en decode | **64/64 exacta** |
-| **Global KV Cache `int4` grupo-32** | `f4puli/flash_kv.py`, `f4puli/kv_cache.py` | **`−0.79 GB` @256K** (`1.77 → 0.98 GB`) | **`17.84 tok/s` @64K**, **`9.26` @131K**, **`6.44` @256K** | `48/64` vs `fp8` (coherente) |
+| **Global KV Cache `int4` asimétrico min-max g32** | `f4puli/flash_kv.py`, `f4puli/kv_cache.py` | **`−0.68 GB` @256K** (`1.77 → 1.09 GB`) | **`17.66` @64K**, **`10.46` @131K**, **`6.08` @256K** | **64/64 exacta** vs `fp8` |
 
 ---
 
@@ -55,6 +55,6 @@ Guía técnica de las optimizaciones implementadas y evaluadas en **`LoyalAI/Loy
 - **Sparsity de atención (ShadowKV / Quest / InfLLM):** en `full_attention` de 13 capas globales a 256K–1M tokens, leer solo los bloques top-k más relevantes en decode (o mantener *landmarks* + ventana) reduce drásticamente el ancho de banda y permite mantener el KV completo en RAM/GPU sin perder recuperación de *needle-in-a-haystack*.
 
 ### E. **Superar el cuello PCIe en `131K–256K` (`head` + capas offloaded)**
-- **Prefetch asíncrono de `lm_head` (`ChunkedHead`):** superponer la transferencia PCIe del chunk `c+1` de `lm_head.st` con el cómputo del chunk `c` usando `copy_stream` + *double buffering* (`−10–25 ms/token` en `131K` y `256K`).
+- **Prefetch asíncrono de `lm_head` (`ChunkedHead`):** *implementado en M10* (`+13.0%` @131K). En `N=14`, limitar el prefetch al caso `N=0` evita contención en el único enlace PCIe Gen4 x8.
 - **Offload híbrido de `lm_head` en CPU DDR5 / OpenMP:** para lotes de 1 token con `head_chunk` pequeño, evaluar si el GEMV 4-bit en CPU AVX2/AVX-512 en paralelo con la GPU ahorra tráfico PCIe.
 - **Pool persistente de memoria fijada (*pinned memory pool*):** evitar `pin_memory()` repetido entre recargas y reducir la presión sobre el working set de WSL2/Windows.
