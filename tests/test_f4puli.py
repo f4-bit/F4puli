@@ -854,3 +854,62 @@ def test_global_kv_batch_dyn_cuda_graph(dtype_mode):
         ref = gc.attend(qn, total_len=pos + b_sz, q_start_pos=pos, scale=scale)
         rel = float((out_buf.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
         assert rel < 0.015, (dtype_mode, pos, rel)
+
+
+# --- C/OpenMP shadow gather & INT4 ShadowKV tests ---
+
+def test_shadow_gather_omp_matches_index_select():
+    from f4puli.shadow_gather import fast_gather_pages, omp_gather_available
+
+    torch.manual_seed(3030)
+    src = torch.randint(0, 256, (128, 64, 2, 128), dtype=torch.uint8)
+    ids = torch.tensor([0, 127, 5, 64, 32, 19, 100, 7, 11, 88], dtype=torch.int64)
+    out = torch.empty((len(ids), 64, 2, 128), dtype=torch.uint8)
+    ref = torch.index_select(src, 0, ids)
+    fast_gather_pages(src, ids, out)
+    assert torch.equal(out, ref)
+    assert omp_gather_available(), "gcc OpenMP gather should compile in WSL2"
+
+
+def test_shadow_kv_int4_short_parity_and_needle():
+    _require_cuda()
+    from f4puli.shadow_kv import PAGE_SIZE, ShadowKVCache
+
+    torch.manual_seed(4040)
+    limit = 256
+    scale = 1.0 / (128 ** 0.5)
+    dense = GlobalKVCache(limit=limit, dtype_mode="int4", device=DEVICE, use_triton=True)
+    shadow = ShadowKVCache(limit=limit, dtype_mode="int4", top_pages=8, device=DEVICE, pin_memory=True)
+
+    k1 = torch.randn((1, 100, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    v1 = torch.randn((1, 100, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    q1 = torch.randn((1, 100, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    dense.update(0, k1, v1)
+    shadow.update(0, k1, v1)
+    y_ref = dense.attend(q1, total_len=100, q_start_pos=0, scale=scale)
+    y_sh = shadow.attend(q1, total_len=100, q_start_pos=0, scale=scale)
+    assert float((y_sh.float() - y_ref.float()).norm() / y_ref.float().norm().clamp_min(1e-6)) < 1e-3
+
+    # Needle-in-a-Haystack in INT4 (8,192 tokens, top_pages=8)
+    total_len = 8192
+    needle_pos = 37 * PAGE_SIZE + 11
+    sh_n = ShadowKVCache(limit=total_len + 16, dtype_mode="int4", top_pages=8, sink_pages=1, recent_pages=1, device=DEVICE)
+    dn_bf16 = GlobalKVCache(limit=total_len + 16, dtype_mode="bf16", device=DEVICE, use_triton=False)
+    k_all = torch.randn((1, total_len, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.1
+    v_all = torch.randn((1, total_len, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.1
+    q_dir = F.normalize(torch.randn((128,), device=DEVICE, dtype=torch.float32), dim=0).to(torch.bfloat16)
+    k_all[0, needle_pos, 0] = q_dir * 160.0
+    k_all[0, needle_pos, 1] = q_dir * 160.0
+    v_all[0, needle_pos, 0] = 3.0
+    v_all[0, needle_pos, 1] = -3.0
+    sh_n.update(0, k_all, v_all)
+    dn_bf16.update(0, k_all, v_all)
+    qn = q_dir.view(1, 1, 1, 128).expand(1, 1, 32, 128).contiguous()
+    kn = torch.zeros((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16)
+    vn = torch.zeros((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16)
+    dn_bf16.update(total_len, kn, vn)
+    sel = sh_n._select_pages(qn, num_full_pages=total_len // PAGE_SIZE)
+    assert 37 in sel.tolist()
+    ys = sh_n.update_and_attend_decode(qn, kn, vn, pos=total_len, scale=scale)
+    yref = dn_bf16.attend(qn, total_len=total_len + 1, q_start_pos=total_len, scale=scale)
+    assert float((ys.float() - yref.float()).norm() / yref.float().norm().clamp_min(1e-6)) < 0.10

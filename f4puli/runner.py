@@ -321,6 +321,7 @@ class OptimizedStream:
                 max_sel_pages=self.shadow_top_pages,
                 num_kv_heads=2,
                 head_dim=128,
+                dtype_mode=self.kv_dtype if self.kv_dtype in ("fp8", "int4") else "fp8",
                 device=self.device,
                 pin_memory=True,
             )
@@ -333,6 +334,7 @@ class OptimizedStream:
             limit=self.end,
             num_kv_heads=2,
             head_dim=128,
+            dtype_mode=self.kv_dtype if self.kv_dtype in ("fp8", "int4") else "fp8",
             top_pages=self.shadow_top_pages,
             device=self.device,
             pin_memory=True,
