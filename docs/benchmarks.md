@@ -447,3 +447,39 @@ Se fusionaron las tres ramas experimentales sobre `main` (`365729c`) añadiendo 
 | **`4K` (`N=0, head=GPU, fp8`)** | **`6.766 / 6.914 GB`** | **`1,492.6`** | `155.89` | **`19.78`** (`50.6 ms/tok`) | **`9.70×`** (`2.04 → 19.78`) |
 | **Código `SpeculativeGraph k=5`** | **`6.695 / 6.755 GB`** | **`1,695.7`** | `98.35` | **`32.49`** (`7.13s` total, `13.47` e2e) | **`15.9×`** (`79.2%` acept., `2.46 tok/step`) |
 | **`1M` (`1,048,576` tokens, `shadow int4` + OpenMP + `fused-cuda`)** | **`6.942 / 7.160 GB`** | **`5,790.1`** | `144.52` | **`14.94`** (`66.9 ms/tok`, **`+12.5%`** vs `shadow-cpp` aislado `13.28`) | **100% del contexto nativo de Puli 30B!** |
+
+---
+
+## 18. Benchmark de calidad en contexto largo (`16,294` tokens, `255` páginas) — `dense` vs `shadow` + auditoría de ceros ternarios
+
+Script: `research/bench_long_quality.py` (en `.gitignore`). **Tarea doble** sobre un archivo de telemetría de ingeniería real (`16,294` tokens, `reasoning_effort="low"`, `max_tokens=512`, `prefill=512`, `N=0, head=GPU`):
+1. **4 agujas alfanuméricas** al 10%, 35%, 65% y 88% (`VALE-7391`, `ORION-4826`, `KITE-9154`, `MARS-2607`).
+2. **5 partidas de presupuesto dispersas** al 15%, 30%, 50%, 70% y 85% (`143 + 227 + 189 + 314 + 162 = 1035`).
+
+| Modo | Contexto activo/capa global | Agujas (`4/4`) | Partidas (`5/5`) | Suma (`1035`) | Match exacto vs `fp8` | Prefill (`tok/s`) | Decode (`tok/s`) | VRAM Pico (`alloc / res.`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`dense_fp8`** (referencia) | 100% (`16,294` tok) | **`4/4`** | **`5/5`** | **Sí (`1035`)** | `220/220` | **`335.16`** (`48.6s`) | **`17.18`** | `6.912 / 7.132 GB` |
+| **`dense_int4`** (asim. g32) | 100% (`16,294` tok) | **`4/4`** | **`5/5`** | **Sí (`1035`)** | **`220/220` (100%!)** | **`336.31`** (`48.5s`) | **`17.93`** | **`6.868 / 7.067 GB`** |
+| `shadow_int4` (`top_pages=16`) | `1,024` tok (`6.3%`) | `0/4` | `3/5` | No (`1127`) | `24/220` | `334.17` | `14.28` | `6.628 / 6.732 GB` |
+| `shadow_int4` (`top_pages=32`) | `2,048` tok (`12.6%`) | `1/4` | `3/5` | No (`1009`) | `5/220` | `334.17` | `14.01` | `6.628 / 6.732 GB` |
+| `shadow_int4` (`top_pages=64`) | `4,096` tok (`25.1%`) | `3/4`\* | `4/5`\*\* | No (`1038`) | `54/220` | `334.17` | `14.09` | `6.628 / 6.732 GB` |
+
+*\*`shadow_int4_tp64` devolvió `MARs-2607` (1 letra en minúscula). \*\*Devolvió `165` en lugar de `162` (`TOTAL: 1038`, error de 3).*
+
+- **Recall real de páginas Quest (`±1` página) en el primer paso de decode (13 capas globales):**
+  - `tp16`: `2–5/13` capas por marcador | `tp32`: `3–6/13` | `tp64`: **`5–11/13`** (`NEEDLE_DELTA` = `5/13`, `BUDGET_ITEM_5` = `7/13`).
+- **Hallazgos clave:**
+  1. **`dense_int4` asimétrico grupo-32 iguala `220/220` tokens exactos a `dense_fp8`** a 16K tokens, siendo ligeramente más rápido (`17.93` vs `17.18 tok/s`) y consumiendo menos VRAM.
+  2. **Por qué `shadow_int4` falla en agregación/multi-aguja incluso al 25% (`tp64`):** `ShadowKVCache._select_pages` aplica `ub.amax(dim=(0, 1))` sobre las **32 cabezas query** usando `k_min/k_max` por página de `64` tokens; un solo canal outlier genera falsos positivos y desplaza páginas reales. Además, en `prefill` sparse (`2048` tok/chunk), los chunks intermedios solo ven `2K` de historial.
+  3. **Oportunidad descubierta en `OptimizedStream.advance()`:** ejecutar `stream._step(chunk=512)` sin `_pending_tail` dio **`336.31 tok/s`** en `16,294` tokens reales (evitando la recomputación de `512 + 1024 + 1536` por cada bloque de `2048` tokens).
+
+### Auditoría de ceros ternarios (CPU, `1.44B` pesos en `layer-00`, `layer-25`, `layer-51`)
+
+| Capa | Pesos ternarios | `-1` | **`0`** | `+1` |
+|---|---:|---:|---:|---:|
+| `layer-00` | `480,509,952` | `28.46%` | **`43.09%`** | `28.45%` |
+| `layer-25` | `480,509,952` | `27.91%` | **`44.18%`** | `27.90%` |
+| `layer-51` | `480,509,952` | `27.95%` | **`44.08%`** | `27.96%` |
+| **Promedio ponderado** | **`1.44B`** | **`28.11%`** | **`43.78%`** | **`28.10%`** |
+
+- **Entropía de Shannon:** `H(0.2811, 0.4378, 0.2811) ≈ 1.550 bits/trit` frente a `1.600 bits/trit` del empaquetado base-3 actual (5 trits/byte). Por tanto, una compresión sin pérdida estilo BITCOS solo ahorraría **~3.1%** en disco/VRAM (~`160 MB` sobre `5.15 GB` ternarios) — **no** es la palanca prioritaria para VRAM en `base-3`, aunque skipping de ceros sí podría aportar en cómputo.
