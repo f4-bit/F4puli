@@ -317,7 +317,7 @@ class OptimizedStream:
         kv_dtype: str = "fp8",
         kv_chunk_size: int = 4096,
         kv_mode: str = "dense",
-        shadow_top_pages: int = 64,
+        shadow_top_pages: int = 128,
         fast_kernels: bool = True,
         device: str = "cuda",
     ):
@@ -618,7 +618,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--offload-layers", type=int, default=8)
     ap.add_argument("--kv-dtype", choices=["bf16", "int8", "fp8", "int4"], default="fp8")
     ap.add_argument("--kv-mode", choices=["dense", "shadow"], default="dense", help="dense (VRAM) or shadow (RAM KV + Quest VRAM landmarks)")
-    ap.add_argument("--shadow-top-pages", type=int, default=64, help="Top-K 64-token pages fetched per global layer in --kv-mode shadow")
+    ap.add_argument("--shadow-top-pages", type=int, default=128, help="Top-K 32-token pages fetched per global layer in --kv-mode shadow")
     ap.add_argument("--kv-chunk-size", type=int, default=4096)
     ap.add_argument("--no-pin-memory", action="store_true")
     ap.add_argument("--fast-kernels", dest="fast_kernels", action="store_true", default=True)

@@ -16,7 +16,7 @@ from f4puli.flash_kv import flash_kv_attend, flash_kv_attend_int4
 from f4puli.kv_cache import INT4_GROUP_SIZE, _quantize_kv, _quantize_kv_int4
 from f4puli.shadow_gather import fast_gather_pages
 
-PAGE_SIZE = 64
+PAGE_SIZE = 32
 
 
 class ShadowStagingPool:
@@ -96,9 +96,9 @@ class ShadowKVCache:
         num_kv_heads: int = 2,
         head_dim: int = 128,
         dtype_mode: str = "fp8",
-        top_pages: int = 64,
-        sink_pages: int = 2,
-        recent_pages: int = 4,
+        top_pages: int = 128,
+        sink_pages: int = 4,
+        recent_pages: int = 8,
         device: str = "cuda",
         pin_memory: bool = True,
         staging_pool: Optional[ShadowStagingPool] = None,
@@ -258,7 +258,9 @@ class ShadowKVCache:
             torch.einsum("hgd,phd->hgp", q_pos, self.k_max[:num_full_pages])
             + torch.einsum("hgd,phd->hgp", q_neg, self.k_min[:num_full_pages])
         )
-        scores = ub.amax(dim=(0, 1)).float()
+        # Average over the 16 GQA query heads per KV head, then max over KV heads,
+        # to suppress single-head outlier false positives under Quest min-max bounds.
+        scores = ub.mean(dim=1).amax(dim=0).float()
 
         if self.sink_pages > 0:
             scores[: min(self.sink_pages, num_full_pages)] = float("inf")

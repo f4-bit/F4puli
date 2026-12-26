@@ -686,8 +686,8 @@ def test_shadow_kv_short_context_exact_fp8_parity():
     rel_pre = float((y_sh.float() - y_ref.float()).norm() / y_ref.float().norm().clamp_min(1e-6))
     assert rel_pre < 1e-3, rel_pre
 
-    # Decode across page boundary (100 -> 132, crossing PAGE_SIZE=64 at 127 -> 128!)
-    for pos in range(100, 2 * PAGE_SIZE + 5):
+    # Decode across page boundary (100 -> 132, crossing page boundary at 127 -> 128!)
+    for pos in range(100, max(2 * PAGE_SIZE + 5, 133)):
         kn = torch.randn((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
         vn = torch.randn((1, 1, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
         qn = torch.randn((1, 1, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5

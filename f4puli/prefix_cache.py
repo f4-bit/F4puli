@@ -19,7 +19,7 @@ class ProfilePreset:
     offload_layers: int
     kv_dtype: str
     kv_mode: str
-    shadow_top_pages: int = 64
+    shadow_top_pages: int = 128
     cuda_graph: bool = True
 
 
@@ -55,7 +55,7 @@ PROFILE_PRESETS: Dict[str, ProfilePreset] = {
         offload_layers=0,
         kv_dtype="fp8",
         kv_mode="shadow",
-        shadow_top_pages=64,
+        shadow_top_pages=128,
         cuda_graph=True,
     ),
     "long512k": ProfilePreset(
@@ -67,7 +67,7 @@ PROFILE_PRESETS: Dict[str, ProfilePreset] = {
         offload_layers=0,
         kv_dtype="int4",
         kv_mode="shadow",
-        shadow_top_pages=64,
+        shadow_top_pages=128,
         cuda_graph=True,
     ),
     "long1m": ProfilePreset(
@@ -79,7 +79,7 @@ PROFILE_PRESETS: Dict[str, ProfilePreset] = {
         offload_layers=0,
         kv_dtype="int4",
         kv_mode="shadow",
-        shadow_top_pages=64,
+        shadow_top_pages=128,
         cuda_graph=True,
     ),
 }
