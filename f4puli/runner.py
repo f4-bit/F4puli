@@ -616,7 +616,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-offload-head", dest="offload_head", action="store_false")
     ap.add_argument("--head-chunk-size", type=int, default=32768)
     ap.add_argument("--offload-layers", type=int, default=8)
-    ap.add_argument("--kv-dtype", choices=["bf16", "int8", "fp8", "int4"], default="fp8")
+    ap.add_argument("--kv-dtype", choices=["bf16", "int8", "fp8", "int4", "tq3"], default="fp8")
     ap.add_argument("--kv-mode", choices=["dense", "shadow"], default="dense", help="dense (VRAM) or shadow (RAM KV + Quest VRAM landmarks)")
     ap.add_argument("--shadow-top-pages", type=int, default=64, help="Top-K 64-token pages fetched per global layer in --kv-mode shadow")
     ap.add_argument("--kv-chunk-size", type=int, default=4096)
@@ -721,7 +721,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             a.cuda_graph
             and a.fast_kernels
             and a.weight_format == "base3"
-            and (a.kv_mode == "shadow" or a.kv_dtype in ("fp8", "int8", "int4"))
+            and (a.kv_mode == "shadow" or a.kv_dtype in ("fp8", "int8", "int4", "tq3"))
         )
         if use_graph:
             if a.kv_mode == "shadow":
@@ -851,7 +851,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             and a.no_recover
             and a.fast_kernels
             and a.weight_format == "base3"
-            and (a.kv_mode == "shadow" or a.kv_dtype in ("fp8", "int8", "int4"))
+            and (a.kv_mode == "shadow" or a.kv_dtype in ("fp8", "int8", "int4", "tq3"))
         )
         if use_graph_gen:
             if a.kv_mode == "shadow":
