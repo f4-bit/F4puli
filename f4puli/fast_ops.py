@@ -241,7 +241,7 @@ def fast_linear(
             if cuda_kernels_available():
                 if is_quad:
                     return cuda_quad_gemv(x, q, s)
-                return cuda_ternary_gemv(x, q, s, g, r)
+                return cuda_ternary_gemv(x, q, s, g, r, warps_per_block=8)
         y = x.new_empty((*x.shape[:-1], m))
         xc = x.contiguous()
         if is_quad:
@@ -266,7 +266,7 @@ def fast_linear(
             )
         return y
 
-    # Prefill path: chunk rows so temp BF16 weight stays ~27 MB max instead of ~265 MB
+    # Prefill path (and B=2..8 speculative verify): chunk rows so temp BF16 weight stays ~27 MB max
     if m <= row_chunk:
         w = x.new_empty((m, k))
         total = m * k

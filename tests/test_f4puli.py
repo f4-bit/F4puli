@@ -399,3 +399,88 @@ def test_cuda_ternary_and_quad_gemv_parity():
     from codec import rot
     d_f16 = torch.randn((K,), device=DEVICE, dtype=torch.float16)
     assert torch.allclose(cuda_fused_rot_d_512(x, d_f16), rot(x.float() * d_f16.float()).to(torch.bfloat16), atol=1e-2, rtol=1e-2)
+
+
+def test_cuda_ternary_2bit_repack_and_gemv_parity():
+    _require_cuda()
+    if str(MODEL_DIR) not in sys.path:
+        sys.path.insert(0, str(MODEL_DIR))
+    from packed_ops import linear as orig_linear
+    from f4puli.cuda_kernels import cuda_kernels_available, cuda_ternary_2bit_gemv, repack_ternary_to_2bit
+
+    if not cuda_kernels_available():
+        pytest.skip("NVRTC CUDA kernels unavailable")
+    torch.manual_seed(88)
+    M, K = 4096, 6656
+    x = torch.randn((1, 1, K), device=DEVICE, dtype=torch.bfloat16)
+    q = torch.randint(0, 243, ((M * K + 4) // 5,), device=DEVICE, dtype=torch.uint8)
+    s = torch.randint(100, 150, (M, K // 128), device=DEVICE, dtype=torch.uint8)
+    g = torch.randint(0, 256, (M, K // 64), device=DEVICE, dtype=torch.uint8)
+    r = (torch.ones((M,), device=DEVICE, dtype=torch.float32) * 0.01).half()
+
+    q2 = repack_ternary_to_2bit(q, M, K)
+    ref = orig_linear(x, q, s, g, r)
+    out = cuda_ternary_2bit_gemv(x, q2, s, g, r)
+    rel = float((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6))
+    assert rel < 1e-3, rel
+
+
+def test_speculative_ngram_drafter_and_lossless_verify():
+    from f4puli.speculative import PromptLookupDrafter, speculative_generate
+
+    drafter = PromptLookupDrafter(ngram_max=4, ngram_min=2, draft_k=4)
+    hist = [10, 20, 30, 40, 50, 60, 70, 10, 20, 30]
+    assert drafter.propose(hist) == [40, 50, 60, 70]
+    assert drafter.propose([1, 2]) == []
+
+    # Deterministic mock stream where greedy target is a periodic sequence over prompt tokens
+    seq = [10, 20, 30, 40, 50, 60, 70, 80]
+
+    class _MockStream:
+        def __init__(self):
+            self.end = 100
+            self.at = 0
+            self.local_cache = []
+            self._pending_tail = None
+
+        def _snapshot_local(self):
+            return list(self.local_cache)
+
+        def advance(self, ids):
+            self.at += ids.shape[1]
+            return torch.tensor([[[self.at]]], dtype=torch.long)
+
+        def _step(self, ids, *, return_all_hidden=False):
+            start = self.at
+            sz = ids.shape[1]
+            self.at += sz
+            hs = torch.arange(start + 1, start + sz + 1, dtype=torch.long).view(1, sz, 1)
+            return hs if return_all_hidden else hs[:, -1:]
+
+        def head(self, h):
+            # Returns logits [1, seq, 100] with argmax determined solely by position
+            bsz, slen, _ = h.shape
+            logits = torch.full((bsz, slen, 100), -10.0)
+            for j in range(slen):
+                pos = int(h[0, j, 0].item())
+                tok = seq[pos % len(seq)]
+                logits[0, j, tok] = 10.0
+            return logits
+
+    prompt = torch.tensor([[10, 20, 30, 40, 50, 60, 70, 80]], dtype=torch.long)
+    ms_spec = _MockStream()
+    spec_toks, stats = speculative_generate(ms_spec, prompt, count=20, draft_k=4, ngram_max=3)
+
+    # Compare against pure greedy reference on same mock
+    ms_ref = _MockStream()
+    h = ms_ref.advance(prompt)
+    ref_toks = []
+    for j in range(20):
+        tok = int(ms_ref.head(h)[0, 0].argmax())
+        ref_toks.append(tok)
+        if j + 1 < 20:
+            h = ms_ref._step(torch.tensor([[tok]]))
+
+    assert spec_toks == ref_toks
+    assert stats.accepted_draft_tokens > 0
+    assert stats.avg_tokens_per_step > 1.0

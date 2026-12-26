@@ -131,3 +131,33 @@ Se añadió **`f4puli/cuda_kernels.py`**, compilado en tiempo de ejecución vía
 - **Por qué hoy estamos en `6.36 tok/s` (`N=0`) y cómo llegar a `50+ tok/s` sin empeorar métricas:**
   1. **Saturar ancho de banda HBM (`6.36 → 22–30 tok/s`):** hoy `ternary_gemv_sm89` logra `~40 GB/s` efectivos porque `Q` está empaquetado en base-3 (5 trits/byte) y necesita LUT/reconstrucción por byte + overhead de lanzamiento PyTorch/ctypes (364 lanzamientos/token). Con **repacking en memoria a `2-bit` (4 trits/byte) o kernel `LUT-GEMV` estilo BitBLAS/Marlin + CUDA Graphs** (1 solo replay por token), es realista subir de `6.36 → 22–30 tok/s`.
   2. **Cruzar `39.9 tok/s` hacia `50+ tok/s` (lossless):** requiere **Speculative Decoding exacto** (por ejemplo, un *draft model* pequeño / n-gram / Medusa / EAGLE que proponga 5–7 tokens y se verifiquen en **1 sola pasada** de `6.41 GB`). Con `22–28 tok/s` base y `~2.0–2.5×` de aceptación lossless, **`50+ tok/s` es físicamente alcanzable con 0% pérdida de calidad** en `N=0` (contextos cortos/medios).
+
+---
+
+## 7. Milestone 5 — Diagnóstico de ancho de banda GDDR6, prototipo `2-bit` y Speculative Decoding N-gram
+
+### Techo real medido de la RTX 4060 Laptop GPU
+- `29.7 MB` D2D copy: `0.268 ms` (**`221.9 GB/s`**)
+- `265 MB` BF16 `F.linear`: `1.081 ms` (**`245.8 GB/s`**, 96% de `256 GB/s`)
+
+### Comparativa en `layer-00.st` real: Triton `_mv` vs `base-3` CUDA vs prototipo `2-bit` (`16 trits/uint32_t`)
+
+| Proyección | Triton `_mv` (`packed_ops.py`) | CUDA `base-3` (`ternary_gemv_v2_sm89`) | CUDA **`2-bit` (`ternary_2bit_gemv_sm89`)** | Speedup vs orig | `rel_err` |
+|---|---:|---:|---:|---:|---:|
+| `mlp.gate_proj` (`19968×6656`) | `2.149 ms` | `0.708 ms` (`42.0 GB/s`) | **`0.560 ms` (`64.9 GB/s`)** | **3.8×** | `0.000003` |
+| `mlp.down_proj` (`6656×19968`) | `1.560 ms` | `0.700 ms` (`42.4 GB/s`) | **`0.564 ms` (`64.4 GB/s`)** | **2.8×** | `0.000000` |
+| `self_attn.q_proj` (`4096×6656`) | `0.330 ms` | `0.156 ms` (`39.2 GB/s`) | **`0.120 ms` (`62.1 GB/s`)** | **2.7×** | `0.000000` |
+
+- **Conclusión clave:** todos los kernels `base-3` (5 trits/byte) se estancan en `~35–42 GB/s` porque el desempaquetado escalar + metadatos no alineados saturan la ALU. Reempaquetar a **`2-bit` (`16 trits/uint32_t`, alineado 1:1 con el grupo de ganancia de 16 pesos)** sube el ancho de banda efectivo en **`+55%` (`42 → 64.9 GB/s`)** y lleva la proyección de 52 capas a **`~105.4 ms` (~`9.5 tok/s`)**. El siguiente salto hacia `~220 GB/s` (`25–30 tok/s`) es reemplazar la suma escalar `dot16` por **`__dp4a` / Tensor Core INT8 `mma.sync`**.
+- **Nota sobre `smallb`:** leer `X` desde memoria global en `ternary_gemm_smallb_sm89` (`B=6`) resultó más lento (`7.90 ms`) que el prefill chunked; quedó desactivado en `fast_ops.py`.
+
+### Speculative Decoding N-gram (`f4puli/speculative.py`, `--speculative ngram --draft-k 5`)
+Prompt real de repetición de código Python (`205` tokens entrada, `96` tokens salida, `N=0`, `head=GPU`, `fp8`):
+
+| Modo | Tiempo total (`tok/s` incl. prefill) | `Peak alloc` | `steps` | `accepted / proposed` | `avg_tok_per_step` |
+|---|---:|---:|---:|---:|---:|
+| Greedy (`none`) | `21.99s` (`4.37 tok/s`) | `6.666 GB` | `96` | — | `1.00` |
+| **Speculative (`ngram, k=5`)** | **`17.98s` (`5.34 tok/s`, `1.22×`)** | **`6.666 GB`** (`+0 B`) | **`52`** | **`44 / 65` (`67.7%`)** | **`1.85`** |
+
+- **Paridad:** `95/96` tokens idénticos; 1 única diferencia menor de empate BF16 en la posición 61 (`\n` vs `\n\n`, causada por usar prefill chunked en verificación vs GEMV en decode). En tests unitarios con stream mock determinista la coincidencia es `100%` exacta.
+- **Tests GPU:** `pytest tests/test_f4puli.py -v` -> **26/26 PASSED** (`7.83s`).

@@ -251,7 +251,7 @@ class OptimizedStream:
         assert h is not None
         return h
 
-    def _step(self, ids: torch.Tensor) -> torch.Tensor:
+    def _step(self, ids: torch.Tensor, *, return_all_hidden: bool = False) -> torch.Tensor:
         m = self.model
         size = ids.size(1)
         assert ids.size(0) == 1 and self.at + size <= self.end
@@ -320,6 +320,8 @@ class OptimizedStream:
                 x = x + b.post_feedforward_layernorm(b.mlp(b.pre_feedforward_layernorm(x)))
 
         self.at += size
+        if return_all_hidden:
+            return m.norm(x)
         return m.norm(x[:, -1:])
 
     def prefill_synthetic_global_kv(self, fill_len: int) -> None:
@@ -465,6 +467,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-pin-memory", action="store_true")
     ap.add_argument("--fast-kernels", dest="fast_kernels", action="store_true", default=True)
     ap.add_argument("--no-fast-kernels", dest="fast_kernels", action="store_false")
+    ap.add_argument("--speculative", choices=["none", "ngram"], default="none")
+    ap.add_argument("--draft-k", type=int, default=5)
+    ap.add_argument("--ngram-max", type=int, default=4)
     ap.add_argument("--vram-budget-gb", type=float, default=7.0)
     ap.add_argument("--memory-plan", action="store_true", help="Print VRAM/RAM estimate and exit")
     ap.add_argument("--benchmark-context", type=int, default=None, help="Synthetic KV stress test length")
@@ -598,9 +603,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         model, head, streamer, limit, mods, kv_dtype=a.kv_dtype, kv_chunk_size=a.kv_chunk_size
     )
     tg = time.perf_counter()
-    tokens = list(
-        stream.generate(ids, count, a.prefill, recover=not a.no_recover, model_dir=a.model_dir)
-    )
+    if a.speculative == "ngram":
+        from f4puli.speculative import speculative_generate
+
+        tokens, spec_stats = speculative_generate(
+            stream, ids, count, a.prefill, draft_k=a.draft_k, ngram_max=a.ngram_max
+        )
+        print(
+            f"Speculative (ngram, k={a.draft_k}): steps={spec_stats.steps} "
+            f"proposed={spec_stats.proposed_draft_tokens} accepted={spec_stats.accepted_draft_tokens} "
+            f"accept_rate={spec_stats.acceptance_rate*100:.1f}% avg_tok_per_step={spec_stats.avg_tokens_per_step:.2f}",
+            file=sys.stderr,
+        )
+    else:
+        tokens = list(
+            stream.generate(ids, count, a.prefill, recover=not a.no_recover, model_dir=a.model_dir)
+        )
     gen_s = time.perf_counter() - tg
 
     print(
