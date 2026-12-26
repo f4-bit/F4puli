@@ -484,3 +484,45 @@ def test_speculative_ngram_drafter_and_lossless_verify():
     assert spec_toks == ref_toks
     assert stats.accepted_draft_tokens > 0
     assert stats.avg_tokens_per_step > 1.0
+
+
+def test_cuda_2bit_dp4a_gemv_and_prefill_parity():
+    _require_cuda()
+    if str(MODEL_DIR) not in sys.path:
+        sys.path.insert(0, str(MODEL_DIR))
+    from codec import rot
+    from packed_ops import linear as orig_linear
+    from f4puli.cuda_kernels import (
+        cuda_fused_rot_d_512_q16,
+        cuda_kernels_available,
+        cuda_ternary_2bit_dp4a_gemv,
+        cuda_ternary_2bit_prefill,
+        repack_ternary_to_2bit,
+    )
+
+    if not cuda_kernels_available():
+        pytest.skip("NVRTC CUDA kernels unavailable")
+    torch.manual_seed(2026)
+    M, K = 4096, 6656
+    x = torch.randn((1, 1, K), device=DEVICE, dtype=torch.bfloat16)
+    d = torch.randn((K,), device=DEVICE, dtype=torch.float16)
+    q = torch.randint(0, 243, ((M * K + 4) // 5,), device=DEVICE, dtype=torch.uint8)
+    s = torch.randint(100, 150, (M, K // 128), device=DEVICE, dtype=torch.uint8)
+    g = torch.randint(0, 256, (M, K // 64), device=DEVICE, dtype=torch.uint8)
+    r = (torch.ones((M,), device=DEVICE, dtype=torch.float32) * 0.01).half()
+
+    q2 = repack_ternary_to_2bit(q, M, K)
+    z_ref = rot(x.float() * d.float()).to(torch.bfloat16)
+    ref_dec = orig_linear(z_ref, q, s, g, r)
+    xq, xs, xsum = cuda_fused_rot_d_512_q16(x, d)
+    out_dec = cuda_ternary_2bit_dp4a_gemv(xq, xs, xsum, q2, s, g, r)
+    rel_dec = float((out_dec.float() - ref_dec.float()).norm() / ref_dec.float().norm().clamp_min(1e-6))
+    assert rel_dec < 0.02, rel_dec
+
+    # Prefill chunked 2-bit
+    xp = torch.randn((1, 13, K), device=DEVICE, dtype=torch.bfloat16)
+    zp = rot(xp.float() * d.float()).to(torch.bfloat16)
+    ref_pre = orig_linear(zp, q, s, g, r)
+    out_pre = cuda_ternary_2bit_prefill(zp, q2, s, g, r, row_chunk=2048)
+    rel_pre = float((out_pre.float() - ref_pre.float()).norm() / ref_pre.float().norm().clamp_min(1e-6))
+    assert rel_pre < 1e-3, rel_pre

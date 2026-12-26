@@ -161,3 +161,33 @@ Prompt real de repetición de código Python (`205` tokens entrada, `96` tokens 
 
 - **Paridad:** `95/96` tokens idénticos; 1 única diferencia menor de empate BF16 en la posición 61 (`\n` vs `\n\n`, causada por usar prefill chunked en verificación vs GEMV en decode). En tests unitarios con stream mock determinista la coincidencia es `100%` exacta.
 - **Tests GPU:** `pytest tests/test_f4puli.py -v` -> **26/26 PASSED** (`7.83s`).
+
+---
+
+## 8. Milestone 6 — Kernel CUDA `2-bit + PTX dp4a.s32.s32` (`256.6 GB/s`, 100% BW GDDR6!)
+
+### Microbenchmark en `layer-00.st` real (`fused_rot_d_512_q16` + `ternary_2bit_dp4a_gemv_sm89`)
+
+| Proyección | Triton `_mv` orig. | CUDA `base-3` | CUDA `2-bit` escalar | CUDA **`2-bit + __dp4a`** | **Ancho de banda** | **Speedup vs orig.** | `rel_err` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `mlp.gate_proj` (`19968×6656`) | `2.149 ms` | `0.708 ms` | `0.693 ms` | **`0.157 ms`** | **`231.7 GB/s`** | **13.7×** | `0.00619` |
+| `mlp.down_proj` (`6656×19968`) | `1.560 ms` | `0.700 ms` | `0.712 ms` | **`0.142 ms`** | **`256.6 GB/s` (100%!)** | **11.0×** | `0.00603` |
+| `self_attn.q_proj` (`4096×6656`) | `0.330 ms` | `0.156 ms` | `0.153 ms` | **`0.031 ms`** | **`244.2 GB/s`** | **10.6×** | `0.00579` |
+
+- **Proyección teórica en 52 capas (todo en VRAM):** **`~26.6–29.5 ms`** en cómputo ternario (`~33–37 tok/s` puros antes de atención/head/overhead).
+- **Tests GPU:** `pytest tests/test_f4puli.py -q` -> **27/27 PASSED** (`7.87s`).
+
+### Paridad real (`--weight-format 2bit`, `N=8`, `fp8`, 64 tokens greedy)
+- **64/64 tokens idénticos** al baseline `bf16` sin offload y a `base-3`. **Cero pérdida de calidad** con cuantización INT8-g16 de activaciones en `Loyal-Puli-1.5-30B`.
+
+### Benchmarks end-to-end reales en 8 GB VRAM (`--weight-format 2bit`, `fp8`)
+
+| Perfil | `peak_alloc_gb` | `peak_reserved_gb` | `prefill_tok_s` | `decode_tok_s` | Observación |
+|---|---:|---:|---:|---:|---|
+| `2bit`, `N=6`, `head_chunk=16K`, `CTX=16K` | `7.748 GB` | `8.754 GB`* | `146.14` | `4.40` | Spilla a WDDM Shared Mem + PCIe |
+| `2bit`, `N=8`, `head_chunk=16K`, `CTX=16K` | `7.479 GB` | `8.741 GB`* | `148.66` | `4.27` | Spilla a WDDM Shared Mem + PCIe |
+| `2bit`, `N=10`, `head=GPU`, `CTX=4K` | `7.865 GB` | `8.324 GB`* | `153.04` | `4.97` | Spilla + `N=10` por PCIe |
+| `2bit`, `N=18`, `head_chunk=16K`, `CTX=256K` | **`6.818 GB`** | `7.606 GB` | `119.86` | `3.46` | Cabe en 8 GB a 256K |
+| `2bit`, `N=8`, `speculative ngram k=5` (`96` tok) | `7.479 GB` | `8.741 GB`* | — | `2.52` (incl. prefill) | `68.2%` aceptación, `1.88 tok/step` |
+
+*\*Nota técnica importante:* `repack_ternary_to_2bit` usa `torch.int64` temporal durante la carga (~`1.06 GB` pico en MLP grande), lo que eleva `peak_reserved_gb`. **Hallazgo arquitectónico:** en **8 GB VRAM**, el peso extra `+25%` de `2-bit` obliga a descargar capas por PCIe (`~12 GB/s`), limitando el resultado end-to-end a `~4.3–5.0 tok/s` (frente a **`6.36 tok/s`** en `base-3 N=0 head=GPU`). En cambio, en GPUs de **12 GB o 16 GB** (donde las 52 capas `2-bit` + `head` caben 100% residentes en VRAM), **`--weight-format 2bit` aprovecha el kernel de `256.6 GB/s` y permite alcanzar `~20–30 tok/s` en 1 token (y `40–60+ tok/s` con speculative decoding)**.

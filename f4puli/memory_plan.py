@@ -96,6 +96,7 @@ def compute_memory_plan(
     pin_memory: bool = True,
     vram_budget_gb: float = 7.0,
     fast_kernels: bool = True,
+    weight_format: str = "base3",
 ) -> MemoryPlan:
     model_path = Path(model_dir)
     cfg_path = model_path / "config.json"
@@ -143,6 +144,9 @@ def compute_memory_plan(
     avg_layer_bytes = max(layer_sizes) if layer_sizes else DEFAULT_LAYER_BYTES
     offload_start = num_layers - offload_layers
     resident_layers_bytes = sum(layer_sizes[:offload_start])
+    if weight_format == "2bit":
+        # 5 trits/byte -> 4 trits/byte (~1.25x on ternary Q bytes, ~1.22x total layer bytes)
+        resident_layers_bytes = int(resident_layers_bytes * 1.22)
     offloaded_layers_bytes = sum(layer_sizes[offload_start:])
 
     vram_weights_resident = resident_layers_bytes

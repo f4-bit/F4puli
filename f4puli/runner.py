@@ -68,16 +68,46 @@ def _import_model_modules(model_dir: Path):
 
 
 class _GpuMatrix(nn.Module):
-    def __init__(self, d: Dict[str, torch.Tensor], k: str, rot_fn, linear_fn, rot_d_fn=None):
+    def __init__(self, d: Dict[str, torch.Tensor], k: str, rot_fn, linear_fn, rot_d_fn=None, weight_format: str = "base3"):
         super().__init__()
-        self.q, self.s, self.d = d[k + ".q"], d[k + ".s"], d[k + ".d"]
+        self.s, self.d = d[k + ".s"], d[k + ".d"]
         self.g = d.get(k + ".g")
         self.r = d.get(k + ".r")
         self._rot = rot_fn
         self._linear = linear_fn
         self._rot_d = rot_d_fn
+        self.m = int(self.s.size(0))
+        self.k_dim = int(self.d.size(0))
+        self.q2 = None
+        self.q = None
+        if weight_format == "2bit" and self.g is not None and self.k_dim % 512 == 0:
+            from f4puli.cuda_kernels import cuda_kernels_available, repack_ternary_to_2bit
+
+            if cuda_kernels_available():
+                self.q2 = repack_ternary_to_2bit(d[k + ".q"], self.m, self.k_dim)
+                # Drop base-3 tensor immediately to avoid doubling resident VRAM
+                del d[k + ".q"]
+            else:
+                self.q = d[k + ".q"]
+        else:
+            self.q = d[k + ".q"]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.q2 is not None:
+            from f4puli.cuda_kernels import (
+                cuda_fused_rot_d_512_q16,
+                cuda_ternary_2bit_dp4a_gemv,
+                cuda_ternary_2bit_prefill,
+            )
+
+            if x.numel() == self.k_dim:
+                xq, xs, xsum = cuda_fused_rot_d_512_q16(x, self.d)
+                return cuda_ternary_2bit_dp4a_gemv(
+                    xq, xs, xsum, self.q2, self.s, self.g, self.r,
+                    warps_per_block=8, out_shape=(*x.shape[:-1], self.m),
+                )
+            z = self._rot_d(x, self.d) if self._rot_d is not None else self._rot(x.float() * self.d.float()).to(x.dtype)
+            return cuda_ternary_2bit_prefill(z, self.q2, self.s, self.g, self.r)
         if self._rot_d is not None:
             z = self._rot_d(x, self.d)
             return self._linear(z, self.q, self.s, self.g, self.r)
@@ -109,6 +139,7 @@ def load_model(
     offload_layers: int,
     pin_memory: bool,
     fast_kernels: bool = True,
+    weight_format: str = "base3",
     device: str = "cuda",
 ):
     load_file = mods["load_file"]
@@ -176,7 +207,17 @@ def load_model(
             d_gpu = unpack_mod.layer(i, scales, device)
             for k, l in list(b.named_modules()):
                 if isinstance(l, nn.Linear):
-                    b.set_submodule(k, _GpuMatrix(d_gpu, k + ".weight", rot_fn, linear_fn, rot_d_fn=rot_d_fn))
+                    b.set_submodule(
+                        k,
+                        _GpuMatrix(
+                            d_gpu,
+                            k + ".weight",
+                            rot_fn,
+                            linear_fn,
+                            rot_d_fn=rot_d_fn,
+                            weight_format=weight_format,
+                        ),
+                    )
                 elif "layernorm" in k:
                     l.weight = nn.Parameter(d_gpu[k + ".weight"], requires_grad=False)
 
@@ -467,6 +508,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-pin-memory", action="store_true")
     ap.add_argument("--fast-kernels", dest="fast_kernels", action="store_true", default=True)
     ap.add_argument("--no-fast-kernels", dest="fast_kernels", action="store_false")
+    ap.add_argument("--weight-format", choices=["base3", "2bit"], default="base3")
     ap.add_argument("--speculative", choices=["none", "ngram"], default="none")
     ap.add_argument("--draft-k", type=int, default=5)
     ap.add_argument("--ngram-max", type=int, default=4)
@@ -498,6 +540,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             pin_memory=pin_memory,
             vram_budget_gb=a.vram_budget_gb,
             fast_kernels=a.fast_kernels,
+            weight_format=a.weight_format,
         )
         print(format_memory_plan(plan))
         return 0
@@ -520,6 +563,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         offload_layers=a.offload_layers,
         pin_memory=pin_memory,
         fast_kernels=a.fast_kernels,
+        weight_format=a.weight_format,
         device="cuda",
     )
     load_s = time.perf_counter() - t0
@@ -569,6 +613,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "offload_layers": a.offload_layers,
             "head_chunk_size": a.head_chunk_size,
             "fast_kernels": a.fast_kernels,
+            "weight_format": a.weight_format,
             "prefill_tok_s": round(n_prefill / max(prefill_s, 1e-6), 2),
             "decode_tok_s": round(n_decode / max(decode_s, 1e-6), 2),
             "peak_alloc_gb": round(torch.cuda.max_memory_allocated() / 1e9, 3),

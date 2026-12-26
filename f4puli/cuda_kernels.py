@@ -361,6 +361,196 @@ __global__ void ternary_2bit_gemv_sm89(
     }
 }
 
+__device__ __forceinline__ int dp4a_s32(int a, int b, int c) {
+    int d;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+
+__device__ __forceinline__ int unpack4_u8_to_i8x4(unsigned int u8) {
+    // Expand 4x 2-bit unsigned digits {0,1,2} in low 8 bits into 4x int8 lanes inside int32
+    return (int)((u8 & 3u) | ((u8 & 12u) << 6) | ((u8 & 48u) << 12) | ((u8 & 192u) << 18));
+}
+
+__global__ void fused_rot_d_512_q16(
+    const unsigned short* __restrict__ X,
+    const void* __restrict__ D,
+    signed char* __restrict__ Xq,
+    float* __restrict__ Xscale,
+    int* __restrict__ Xsum16,
+    int K,
+    int d_is_fp16
+) {
+    // 1 block of 256 threads per 512-element segment: FWHT-512 + INT8 quant per group of 16
+    const int seg = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int base = seg << 9;
+    const int d_base = (base % K);
+
+    __shared__ float buf[512];
+    const int i0 = tid;
+    const int i1 = tid + 256;
+    float d0, d1;
+    if (d_is_fp16) {
+        const unsigned short* D16 = (const unsigned short*)D;
+        d0 = fp16_to_f32(__ldg(D16 + d_base + i0));
+        d1 = fp16_to_f32(__ldg(D16 + d_base + i1));
+    } else {
+        const float* D32 = (const float*)D;
+        d0 = __ldg(D32 + d_base + i0);
+        d1 = __ldg(D32 + d_base + i1);
+    }
+    buf[i0] = bf16_to_f32(__ldg(X + base + i0)) * d0;
+    buf[i1] = bf16_to_f32(__ldg(X + base + i1)) * d1;
+    __syncthreads();
+
+    #pragma unroll
+    for (int step = 1; step < 512; step <<= 1) {
+        const int block = step << 1;
+        const int group = tid / step;
+        const int offset = tid % step;
+        const int a_idx = group * block + offset;
+        const int b_idx = a_idx + step;
+        const float a = buf[a_idx];
+        const float b = buf[b_idx];
+        buf[a_idx] = a + b;
+        buf[b_idx] = a - b;
+        __syncthreads();
+    }
+
+    const float inv_sqrt512 = 0.04419417382415922f;
+    // First warp (32 threads) quantizes the 32 groups of 16 elements
+    if (tid < 32) {
+        const int g_base = tid << 4;
+        float vals[16];
+        float amax = 1e-6f;
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            float v = buf[g_base + p] * inv_sqrt512;
+            vals[p] = v;
+            float av = fabsf(v);
+            if (av > amax) amax = av;
+        }
+        const float scale = amax * (1.0f / 127.0f);
+        const float inv_scale = 127.0f / amax;
+        int sum16 = 0;
+        #pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            int q = __float2int_rn(vals[p] * inv_scale);
+            q = max(-127, min(127, q));
+            Xq[base + g_base + p] = (signed char)q;
+            sum16 += q;
+        }
+        const int g_idx = (seg << 5) + tid;
+        Xscale[g_idx] = scale;
+        Xsum16[g_idx] = sum16;
+    }
+}
+
+__global__ void ternary_2bit_dp4a_gemv_sm89(
+    const signed char* __restrict__ Xq,
+    const float* __restrict__ Xscale,
+    const int* __restrict__ Xsum16,
+    const unsigned int* __restrict__ Q2,
+    const unsigned char* __restrict__ Scale,
+    const unsigned char* __restrict__ Gain,
+    const void* __restrict__ Ref,
+    unsigned short* __restrict__ Y,
+    int M,
+    int K,
+    int r_is_fp16
+) {
+    // 16 trits/uint32_t + 128-bit int4 Xq load + 4x PTX dp4a.s32.s32 with exact borrow-free bias!
+    // sum_{i=0..15} (b_i - 1) * xq_i = sum_{i=0..15} b_i * xq_i - sum16(xq)
+    const int n_warps = blockDim.x >> 5;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * n_warps + warp_id;
+
+    __shared__ float s_exp2[256];
+    __shared__ float s_gain[4];
+    for (int idx = threadIdx.x; idx < 256; idx += blockDim.x) {
+        s_exp2[idx] = c_exp2[idx];
+    }
+    if (threadIdx.x < 4) s_gain[threadIdx.x] = c_gain[threadIdx.x];
+    __syncthreads();
+
+    if (row >= M) return;
+
+    const float ref = r_is_fp16
+        ? fp16_to_f32(__ldg(((const unsigned short*)Ref) + row))
+        : __ldg(((const float*)Ref) + row);
+
+    const int n_words = K >> 4;
+    const int k_s_stride = K >> 7;
+    const int k_g_stride = K >> 6;
+
+    const unsigned int* row_q2 = Q2 + (long long)row * n_words;
+    const unsigned char* row_s = Scale + (long long)row * k_s_stride;
+    const unsigned char* row_g = Gain + (long long)row * k_g_stride;
+    const int4* Xq4 = (const int4*)Xq;
+
+    float acc = 0.0f;
+
+    for (int w = lane; w < n_words; w += 32) {
+        const unsigned int word = __ldg(row_q2 + w);
+        const int4 x4 = __ldg(Xq4 + w);
+
+        int dot = 0;
+        dot = dp4a_s32(unpack4_u8_to_i8x4(word & 255u), x4.x, dot);
+        dot = dp4a_s32(unpack4_u8_to_i8x4((word >> 8) & 255u), x4.y, dot);
+        dot = dp4a_s32(unpack4_u8_to_i8x4((word >> 16) & 255u), x4.z, dot);
+        dot = dp4a_s32(unpack4_u8_to_i8x4(word >> 24), x4.w, dot);
+        dot -= __ldg(Xsum16 + w);
+
+        const float sc = s_exp2[__ldg(row_s + (w >> 3))];
+        const float ga = s_gain[(__ldg(row_g + (w >> 2)) >> ((w & 3) << 1)) & 3];
+        acc += (float)dot * (__ldg(Xscale + w) * ga * sc);
+    }
+
+    acc = warp_reduce_sum(acc * ref);
+    if (lane == 0) {
+        Y[row] = f32_to_bf16(acc);
+    }
+}
+
+__global__ void expand_2bit_chunk(
+    const unsigned int* __restrict__ Q2,
+    const unsigned char* __restrict__ Scale,
+    const unsigned char* __restrict__ Gain,
+    const void* __restrict__ Ref,
+    unsigned short* __restrict__ Out,
+    int row_start,
+    int num_rows,
+    int K,
+    int r_is_fp16
+) {
+    // 1 thread per uint32_t (16 weights)
+    const int n_words = K >> 4;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total_words = num_rows * n_words;
+    if (idx >= total_words) return;
+
+    const int local_row = idx / n_words;
+    const int w = idx - local_row * n_words;
+    const int row = row_start + local_row;
+
+    const unsigned int word = __ldg(Q2 + (long long)row * n_words + w);
+    const unsigned char code = __ldg(Scale + (long long)row * (K >> 7) + (w >> 3));
+    const unsigned char g_raw = __ldg(Gain + (long long)row * (K >> 6) + (w >> 2));
+    const float ref = r_is_fp16
+        ? fp16_to_f32(__ldg(((const unsigned short*)Ref) + row))
+        : __ldg(((const float*)Ref) + row);
+    const float sc = c_exp2[code] * c_gain[(g_raw >> ((w & 3) << 1)) & 3] * ref;
+
+    const long long out_base = (long long)idx << 4;
+    #pragma unroll
+    for (int p = 0; p < 16; ++p) {
+        const float t = (float)((word >> (p << 1)) & 3u) - 1.0f;
+        Out[out_base + p] = f32_to_bf16(t * sc);
+    }
+}
+
 __global__ void quad_gemv_sm89(
     const unsigned short* __restrict__ X,
     const unsigned char* __restrict__ Q,
@@ -509,6 +699,9 @@ class _CudaKernelModule:
 
         self.fn_ternary = self._get_fn(b"ternary_gemv_v2_sm89")
         self.fn_ternary_2bit = self._get_fn(b"ternary_2bit_gemv_sm89")
+        self.fn_ternary_2bit_dp4a = self._get_fn(b"ternary_2bit_dp4a_gemv_sm89")
+        self.fn_expand_2bit = self._get_fn(b"expand_2bit_chunk")
+        self.fn_rot_q16 = self._get_fn(b"fused_rot_d_512_q16")
         self.fn_ternary_smallb = self._get_fn(b"ternary_gemm_smallb_sm89")
         self.fn_quad = self._get_fn(b"quad_gemv_sm89")
         self.fn_rot = self._get_fn(b"fused_rot_d_512")
@@ -693,6 +886,99 @@ def cuda_ternary_2bit_gemv(
         stream,
     )
     return y
+
+
+def cuda_fused_rot_d_512_q16(x: torch.Tensor, d: torch.Tensor):
+    k = int(x.size(-1))
+    assert k % 512 == 0 and x.dtype == torch.bfloat16 and d.dtype in (torch.float16, torch.float32)
+    n_elems = x.numel()
+    n_groups = n_elems // 16
+    xq = torch.empty((n_elems,), dtype=torch.int8, device=x.device)
+    xscale = torch.empty((n_groups,), dtype=torch.float32, device=x.device)
+    xsum16 = torch.empty((n_groups,), dtype=torch.int32, device=x.device)
+    dev_idx = x.device.index or 0
+    mod = get_module(dev_idx)
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    d_is_fp16 = 1 if d.dtype == torch.float16 else 0
+    mod._launch(
+        mod.fn_rot_q16,
+        n_elems // 512,
+        256,
+        0,
+        [x.contiguous(), d.contiguous(), xq, xscale, xsum16, k, d_is_fp16],
+        stream,
+    )
+    return xq, xscale, xsum16
+
+
+def cuda_ternary_2bit_dp4a_gemv(
+    xq: torch.Tensor,
+    xscale: torch.Tensor,
+    xsum16: torch.Tensor,
+    q2: torch.Tensor,
+    s: torch.Tensor,
+    g: torch.Tensor,
+    r: torch.Tensor,
+    warps_per_block: int = 8,
+    out_shape=None,
+) -> torch.Tensor:
+    m = int(s.size(0))
+    k = int(xq.numel())
+    y = torch.empty(out_shape if out_shape is not None else (1, 1, m), dtype=torch.bfloat16, device=q2.device)
+    dev_idx = q2.device.index or 0
+    mod = get_module(dev_idx)
+    stream = torch.cuda.current_stream(q2.device).cuda_stream
+    r_is_fp16 = 1 if r.dtype == torch.float16 else 0
+    assert r.dtype in (torch.float16, torch.float32), f"Unsupported Ref dtype: {r.dtype}"
+    grid_x = (m + warps_per_block - 1) // warps_per_block
+    mod._launch(
+        mod.fn_ternary_2bit_dp4a,
+        grid_x,
+        warps_per_block * 32,
+        0,
+        [xq, xscale, xsum16, q2, s, g, r, y, m, k, r_is_fp16],
+        stream,
+    )
+    return y
+
+
+def cuda_ternary_2bit_prefill(
+    x: torch.Tensor,
+    q2: torch.Tensor,
+    s: torch.Tensor,
+    g: torch.Tensor,
+    r: torch.Tensor,
+    row_chunk: int = 2048,
+) -> torch.Tensor:
+    import torch.nn.functional as F
+
+    m = int(s.size(0))
+    k = int(x.size(-1))
+    n_words = k // 16
+    dev_idx = x.device.index or 0
+    mod = get_module(dev_idx)
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    r_is_fp16 = 1 if r.dtype == torch.float16 else 0
+
+    eff_chunk = min(row_chunk, m)
+    w_buf = x.new_empty((eff_chunk, k))
+    out = x.new_empty((*x.shape[:-1], m))
+    for start in range(0, m, eff_chunk):
+        end = min(start + eff_chunk, m)
+        rows = end - start
+        total_words = rows * n_words
+        grid_x = (total_words + 255) // 256
+        w_view = w_buf[:rows]
+        mod._launch(
+            mod.fn_expand_2bit,
+            grid_x,
+            256,
+            0,
+            [q2, s, g, r, w_view, start, rows, k, r_is_fp16],
+            stream,
+        )
+        out[..., start:end] = F.linear(x, w_view)
+    return out
 
 
 def cuda_quad_gemv(
