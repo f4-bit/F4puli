@@ -429,3 +429,21 @@ Se eliminó tanto el overhead Python/PyTorch (`~82 ms/paso`) como la recomputaci
 | **Decode `256K` denso (`int4` asim., `64/64` exacta)** | `0.55 tok/s` | **`6.08 tok/s`** (`6.54 GB` alloc, `N=8`) | **`11.1×`** (`−1.01 GB`) |
 | **Decode `256K` sparse (`ShadowKV / Quest`)** | `0.55 tok/s` | **`13.65 tok/s`** (`6.78 GB` alloc, `N=0`) | **`24.8×`** |
 | **Decode `512K` sparse (`ShadowKV / Quest`)** | *OOM* | **`14.07 tok/s`** (`6.84 GB` alloc, `4.90 GB` RSS) | **Medio millón de tokens!** |
+
+---
+
+## 17. Integración en `main` — Fusión de `exp/fused-cuda` + `exp/shadow-cpp` + `exp/usable-server`
+
+Se fusionaron las tres ramas experimentales sobre `main` (`365729c`) añadiendo además el perfil **`long1m`** en `PROFILE_PRESETS`:
+- **`exp/fused-cuda` (`527efa8`):** `quad_dp4a_gemv_sm89` (`lm_head` `714 MB`: **`5.337 ms (133.9 GB/s) → 2.901 ms (246.3 GB/s, 96.2% GDDR6, 1.84×)`**), `fused_rot_d_512_q16_2way`/`4way` (satura los 24 SMs, `312 → 104` lanzamientos) y `_flash_kv_reduce_splitk` Triton (`−156` micro-kernels/token). Paridad: **`64/64` exacta**.
+- **`exp/shadow-cpp` (`8b0c9c8`):** `gather_pages_omp` (C/OpenMP con `gcc -O3 -fopenmp`) + `ShadowKV` extendido a `int4` asimétrico en RAM (`512K`: `5,013 → 3,760 MiB` RSS, `−1.25 GB` RAM).
+- **`exp/usable-server` (`b275a8d`):** carga paralela `ThreadPoolExecutor(8)`, `PrefixSession` multi-turno y servidor OpenAI HTTP/SSE (`serve.py`, cero dependencias extra).
+- **Tests GPU combinados en `main`:** `pytest tests/test_f4puli.py -v` -> **`44/44 PASSED`** (`9.80s`, 0 skipped).
+
+### Benchmarks combinados en `main` (`RTX 4060 Laptop, 8 GB VRAM`)
+
+| Escenario | VRAM Pico (`alloc` / `res.`) | `RSS` (MiB) | Prefill (`tok/s`) | **Decode (`tok/s`)** | Mejora vs M2 |
+|---|---:|---:|---:|---:|---:|
+| **`4K` (`N=0, head=GPU, fp8`)** | **`6.766 / 6.914 GB`** | **`1,492.6`** | `155.89` | **`19.78`** (`50.6 ms/tok`) | **`9.70×`** (`2.04 → 19.78`) |
+| **Código `SpeculativeGraph k=5`** | **`6.695 / 6.755 GB`** | **`1,695.7`** | `98.35` | **`32.49`** (`7.13s` total, `13.47` e2e) | **`15.9×`** (`79.2%` acept., `2.46 tok/step`) |
+| **`1M` (`1,048,576` tokens, `shadow int4` + OpenMP + `fused-cuda`)** | **`6.942 / 7.160 GB`** | **`5,790.1`** | `144.52` | **`14.94`** (`66.9 ms/tok`, **`+12.5%`** vs `shadow-cpp` aislado `13.28`) | **100% del contexto nativo de Puli 30B!** |
