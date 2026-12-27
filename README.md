@@ -47,7 +47,7 @@ Laboratorio de investigación open source para ejecutar **`LoyalAI/Loyal-Puli-1.
 - `docs/benchmarks.md`: Resultados verificados de paridad, escalado 4K–1M y evolución **M2 → `main` integrado (`2.04 → 19.78 tok/s` @4K, `32.49 tok/s` código, `14.94 tok/s` @1M)**.
 - `docs/optimization_techniques.md`: Análisis técnico y hoja de ruta lossless (CUDA Graphs, fusión, Self-Speculative, Prefix Caching, KIVI, ShadowKV/Quest/InfLLM, async head prefetch).
 - `f4puli/`, `run.py` y `serve.py`: Runner CUDA optimizado + servidor OpenAI HTTP/SSE (`--memory-plan`, offloading asíncrono, `ChunkedHead`, `GlobalKVCache` FP8/INT8/INT4/BF16, `LocalRingKVCache`, `ShadowKVCache` + OpenMP gather, `PrefixSession`, `flash_kv.py`, `cuda_kernels.py` con `quad_dp4a` `246.3 GB/s`, `cuda_graph.py` completo/parcial/14-segmentos/speculative y `speculative.py`).
-- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`50/50 PASSED`).
+- `tests/test_f4puli.py`: Suite de pruebas unitarias/adversariales en GPU (`51/51 PASSED`).
 
 ## Uso rápido (WSL2 / Linux CUDA)
 
@@ -101,7 +101,9 @@ python run.py "Answer in one sentence. Why does ice float?" --strength low --max
   - **`256K` (`shadow fp8`):** **`6.781 / 6.956 GB`**, **`3.24 GB` RSS**, **`13.84 tok/s` decode** (**`25.2×`** vs M2 `0.55 tok/s`).
   - **`512K` (`shadow int4`):** **`6.834 / 7.040 GB`**, **`3.67 GB` RSS**, **`13.24 tok/s` decode**.
   - **`1M` (`1,048,576` tokens, `shadow int4`):** **`6.942 / 7.160 GB`**, **`5.65 GB` RSS**, **`144.5 tok/s` encode**, **`14.94 tok/s` decode** (**100% del contexto nativo de Puli 30B!**).
-- **Speculative Decoding + CUDA Graphs (`SpeculativeGraphRunner` `B=1` y `B=K+1`, `0 B` extra VRAM):** **`32.49 tok/s` decode puro** (`k=5`, **`79.2%` aceptación**, **`2.46 tok/step`**, **`15.9×`** vs M2 `2.04 tok/s`, `7.13s` total / `13.47 tok/s` incl. prefill) en `6.695 / 6.755 GB` y `1.66 GB` RSS.
+- **Speculative Decoding + CUDA Graphs (`SpeculativeGraphRunner` `B=1` y `B=K+1`, `0 B` extra VRAM):**
+  - **`tq3` (`CODE_PROMPT`, `k=5`):** **`44.79 tok/s` decode** (**`2.26×`** vs `19.86`, **`93.8%` aceptación**, **`4.80 tok/step`**, **`96/96` exacto**, `6.709 / 6.820 GB` VRAM).
+  - **`fp8`/`int8` (`k=5`):** **`32.49 tok/s` decode puro** (**`79.2%` aceptación**, **`2.46 tok/step`**, **`15.9×`** vs M2 `2.04 tok/s`, `7.13s` total / `13.47 tok/s` incl. prefill) en `6.695 / 6.755 GB` y `1.66 GB` RSS.
 - **`base-3 + dp4a` (`0 B` extra VRAM):** `s_b3[256]` `uint64_t` funnel-shift LUT en SRAM lleva `mlp.gate_proj` a **`0.234 ms` (`126.9 GB/s`, `9.2×` vs Triton orig.)**.
 - **`2-bit + dp4a` (12–16 GB VRAM):** `mlp.down_proj` alcanza **`0.142 ms` (`256.6 GB/s`, `100%` BW GDDR6, `11.0×` vs Triton orig.)** con **`64/64` paridad exacta**.
 
