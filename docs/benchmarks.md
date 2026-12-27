@@ -566,3 +566,27 @@ Se fusionaron ambas ramas ganadoras en `main` (conservando `origin/exp/shadow-qu
 ### D. Conclusión técnica
 - `tq3` en DRAM fría ya cuesta **`~5.92–6.22 ms/tok`** en `131K`, frente a **`4.29 ms/tok`** de `fp8` saturando **`206.5 GB/s`** (~100% del BW sostenido actual). Solo quedan **`~2 ms/tok`** (`~+0.6 tok/s`) de margen optimizable dentro de la atención `tq3`.
 - La siguiente palanca real para superar **`~18 tok/s`** en `131K` denso son los **pesos ternarios (`5.69 GB` `base-3`)** o **decodificación especulativa multi-token (`B=K+1`)**.
+
+---
+
+## 22. Rama `exp/base3-fast-gemv` — Auditoría en DRAM fría de `base-3` (`dp4a` vs `coalesced` vs `T-MAC`)
+
+Se evaluaron candidatos sin VRAM extra (`0 B`) sobre **`4` matrices distintas de `19968×6656`** (**`118.95 MB`** >> `32 MB` caché L2) para medir tráfico real GDDR6 en la RTX 4060 Laptop (`f4puli/cuda_kernels.py` no se modificó al no superarse el baseline):
+
+| Kernel | `4×` (`ms`) | `ms/mat` | BW efectivo | `max_abs` vs ref | Diagnóstico |
+|---|---:|---:|---:|---:|---|
+| `bw_floor_u4` (solo lectura `uint4`) | **`0.466`** | **`0.1165`** | **`255.3 GB/s`** | — | Techo real GDDR6 (`2.14×` sobre baseline) |
+| **`baseline dp4a` (actual en `main`)** | **`0.996`** | **`0.2491`** | **`119.4 GB/s`** | ref | Mejor kernel `0 B` VRAM |
+| `dp4a_nometa_2r` (sin `row_s`/`row_g`/`Xscale`/`Xsum16`) | `0.802` | `0.2004` | `148.3 GB/s` | — | Metadata cuesta **`~19.5%`** (`0.049 ms/mat`) |
+| `dp4a_fsh_2r` (`__funnelshift_r` directo) | `1.060` | `0.2650` | `112.2 GB/s` | `0.0000e+00` | Más presión de registros/branching |
+| `dp4a_u32_fsh_2r` (`s_lo`/`s_hi` 32-bit, sin `uint64`) | `1.074` | `0.2685` | `110.7 GB/s` | `0.0000e+00` | Más instrucciones 32-bit por grupo |
+| `dp4a_4r_w8` (4 filas/warp) | `1.262` | `0.3154` | `94.3 GB/s` | `0.0000e+00` | Menos ocupación / register pressure |
+| `tmac_f16_gemv*` (`LUT[K/5][256]` `682 KB` en L2; build `0.0266 ms`) | `3.158` | `0.7895` | `37.7 GB/s` | — | Gather aleatorio en L2 (`682 KB >> 128 KB` L1) |
+| `tmac_f32_gemv*` (`LUT[K/5][256]` `1.36 MB` en L2; build `0.0236 ms`) | `3.363` | `0.8407` | `35.4 GB/s` | — | Igual: serialización por latencia L2 |
+| `tmac_real_1r*` (rebuild por bloque en SRAM) | `37.911` | `9.4776` | `3.1 GB/s` | — | `2,496` bloques reconstruyendo `LUT` |
+
+*(En caché L2, `coop_1r_w8`, `coop_2r_w8`, `coop_4r_w8` y `coop_2r_w4` con staging cooperativo `uint32 -> __shared__` también quedaron ligeramente por detrás del baseline: `0.295–0.308 ms` vs `0.280 ms` en `19968×6656`, `max_abs=0.0`.)*
+
+### Conclusión de la rama
+- **Por qué T-MAC (`LUT[243]`) pierde `3.2×` en GPU (`sm_89`):** a diferencia de CPU/ARM (`vtbl`/`pshufb` en registros), una `LUT` de `682 KB` excede la caché L1 (`128 KB`), convirtiendo cada byte en un *gather* aleatorio a L2 (`~200` ciclos).
+- **Cuello real de `base-3`:** ~`19.5%` en metadata (`row_s`/`row_g`/`Xscale`/`Xsum16`) y ~`33%` en `s_b3` + shifts de alineación `r0`. No se modifica `f4puli/cuda_kernels.py` en esta rama.
