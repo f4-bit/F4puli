@@ -12,7 +12,7 @@ from typing import Optional
 
 import torch
 
-from f4puli.flash_kv import flash_kv_attend, flash_kv_attend_int4
+from f4puli.flash_kv import flash_kv_attend, flash_kv_attend_int4, had128
 from f4puli.kv_cache import INT4_GROUP_SIZE, _quantize_kv, _quantize_kv_int4
 from f4puli.shadow_gather import fast_gather_pages
 
@@ -156,8 +156,9 @@ class ShadowKVCache:
         self.cur_vm = torch.empty((1, PAGE_SIZE, self.num_kv_heads, s_dim), dtype=torch.bfloat16, device=device) if dtype_mode == "int4" else None
 
     def _update_landmarks(self, page_id: int, k_bf16: torch.Tensor) -> None:
-        pmin = k_bf16.amin(dim=0)
-        pmax = k_bf16.amax(dim=0)
+        k_rot = had128(k_bf16)
+        pmin = k_rot.amin(dim=0)
+        pmax = k_rot.amax(dim=0)
         self.k_min[page_id] = torch.minimum(self.k_min[page_id], pmin)
         self.k_max[page_id] = torch.maximum(self.k_max[page_id], pmax)
 
@@ -246,7 +247,7 @@ class ShadowKVCache:
 
         q_len = int(q.shape[1])
         group = int(q.shape[2]) // self.num_kv_heads
-        q_h = q.reshape(q_len, self.num_kv_heads, group, self.head_dim).to(torch.bfloat16)
+        q_h = had128(q.reshape(q_len, self.num_kv_heads, group, self.head_dim).to(torch.bfloat16))
         if q_len > 1:
             q_pos = q_h.clamp_min(0).amax(dim=0)
             q_neg = q_h.clamp_max(0).amin(dim=0)
@@ -258,7 +259,7 @@ class ShadowKVCache:
             torch.einsum("hgd,phd->hgp", q_pos, self.k_max[:num_full_pages])
             + torch.einsum("hgd,phd->hgp", q_neg, self.k_min[:num_full_pages])
         )
-        scores = ub.amax(dim=(0, 1)).float()
+        scores = ub.mean(dim=1).amax(dim=0).float()
 
         if self.sink_pages > 0:
             scores[: min(self.sink_pages, num_full_pages)] = float("inf")

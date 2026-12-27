@@ -566,3 +566,20 @@ Se fusionaron ambas ramas ganadoras en `main` (conservando `origin/exp/shadow-qu
 ### D. Conclusión técnica
 - `tq3` en DRAM fría ya cuesta **`~5.92–6.22 ms/tok`** en `131K`, frente a **`4.29 ms/tok`** de `fp8` saturando **`206.5 GB/s`** (~100% del BW sostenido actual). Solo quedan **`~2 ms/tok`** (`~+0.6 tok/s`) de margen optimizable dentro de la atención `tq3`.
 - La siguiente palanca real para superar **`~18 tok/s`** en `131K` denso son los **pesos ternarios (`5.69 GB` `base-3`)** o **decodificación especulativa multi-token (`B=K+1`)**.
+
+---
+
+## 22. Rama `exp/adamas-hadamard-shadow` — Landmarks Hadamard-128 en `ShadowKV` (`0 B` extra VRAM)
+
+### A. Calidad `16,294` tokens (`shadow_int4`, `top_pages=64`, `PAGE_SIZE=64`)
+
+| Variante | Agujas | Partidas (`sum_ok`) | Recall paso 0 (`ALPHA/BETA/GAMMA/DELTA`, `B1..B5`) | Prefill (`tok/s`) | Decode (`tok/s`) | VRAM (`alloc / res.`) |
+|---|---:|---:|---|---:|---:|---:|
+| Baseline `shadow_int4` (`amax`) | `3/4` | `4/5` (`False`) | `5–11/13` | — | — | — |
+| **A:** `had128` + `ub.amax(dim=(0,1))` | `3/4` | `0/5` (trunc. `512`) | `6/13/6/3`, `9/10/10/5/5` | `342.85` | `13.86` | `7.031 / 7.311 GB` |
+| **B:** `had128` + `ub.mean(dim=1).amax(dim=0)` (retenida) | **`3/4`** | **`3/5`** (`False`) | `6/13/6/3`, `10/11/11/5/4` | **`363.74`** | `13.85` | `7.032 / 7.304 GB` |
+
+- **Hallazgo científico:** `had128` **eleva `NEEDLE_BETA` a `13/13` (100% de capas)** y `BUDGET_1/2/3` a `10–11/13`, y `ub.mean(dim=1)` corrige gran parte del daño de `amax`. Sin embargo, al repartir los outliers entre las 128 coordenadas, la caja `min/max` sobre 64 tokens se infla isotrópicamente y deja `NEEDLE_DELTA` en `3/13` y `BUDGET_4/5` en `4–5/13` (no supera a **`dense_tq3` `4/4, 5/5, TOTAL: 1035`** ni al baseline `shadow_int4` `4/5`).
+
+### B. Tests y benchmark `1M` (`1,048,544` tok, Variante B, `50/50 PASSED` en `7.05s`)
+- **`1M` `shadow_int4` (`top_pages=64`, `N=0, head=GPU`):** **`161.73 tok/s` prefill** (`+11.9%` vs `144.5`), **`14.24 tok/s` decode** (`-4.7%` vs `14.94`), **`6.942 / 7.166 GB` VRAM** (`0 B` extra VRAM), `5,794.9 MiB` RSS.
