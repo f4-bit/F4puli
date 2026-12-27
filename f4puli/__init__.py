@@ -18,4 +18,5 @@ __all__ = [
     "shadow_gather",
     "shadow_kv",
     "speculative",
+    "tools",
 ]

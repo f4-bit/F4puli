@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import time
-from typing import Any, Dict, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
+
+from f4puli.tools import normalize_messages_for_template
 
 
 @dataclass(frozen=True)
@@ -246,17 +248,24 @@ class PrefixSession:
     @torch.inference_mode()
     def generate_stream(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         max_tokens: int = 256,
         reasoning_effort: str = "low",
+        tools: Optional[List[Dict[str, Any]]] = None,
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> Iterator[Dict[str, Any]]:
-        ids_list = self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=True,
-            return_dict=False,
-            reasoning_effort=reasoning_effort,
-            add_generation_prompt=True,
-        )
+        norm_messages = normalize_messages_for_template(messages)
+        template_kwargs: Dict[str, Any] = {
+            "tokenize": True,
+            "return_dict": False,
+            "reasoning_effort": reasoning_effort,
+            "add_generation_prompt": True,
+        }
+        if tools is not None:
+            template_kwargs["tools"] = tools
+        if response_format is not None:
+            template_kwargs["response_format"] = response_format
+        ids_list = self.tokenizer.apply_chat_template(norm_messages, **template_kwargs)
         max_ctx = int(self.stream.end)
         if len(ids_list) >= max_ctx:
             raise ValueError(f"Prompt ({len(ids_list)} tokens) exceeds max_context ({max_ctx})")

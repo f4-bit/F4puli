@@ -1310,3 +1310,252 @@ def test_openai_server_rejects_non_positive_max_tokens():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_tools_parse_single_parallel_multiline_and_schema_types():
+    import json
+    from f4puli.tools import parse_puli_output
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "zip_code": {"type": "string"},
+                        "days": {"type": "integer"},
+                        "metric": {"type": "boolean"},
+                        "filters": {"type": "array"},
+                        "meta": {"type": "object"},
+                        "extra": {"type": "null"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write_note",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"body": {"type": "string"}},
+                },
+            },
+        },
+    ]
+
+    # Single plain text without protocol tags -> preserved verbatim
+    plain = parse_puli_output("Just a normal reply.", tools=tools)
+    assert plain.has_protocol_tags is False
+    assert plain.content == "Just a normal reply."
+    assert plain.tool_calls == []
+
+    # Reasoning + commentary + 2 parallel calls + multiline + string preservation + HTML entities
+    raw = (
+        "to=self<|message|>Need weather and a note.<|eom|>"
+        "to=commentary<|message|>Checking both now.<|eom|>"
+        "to=get_weather<|message|><atem:function_calls>\n"
+        '<atem:invoke name="get_weather">\n'
+        '<atem:parameter name="city"> Bogota </atem:parameter>\n'
+        '<atem:parameter name="zip_code">00701</atem:parameter>\n'
+        '<atem:parameter name="days">3</atem:parameter>\n'
+        '<atem:parameter name="metric">true</atem:parameter>\n'
+        '<atem:parameter name="filters">["wind", "rain"]</atem:parameter>\n'
+        '<atem:parameter name="meta">{"src": "api"}</atem:parameter>\n'
+        '<atem:parameter name="extra">null</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls><|eom|>"
+        "to=write_note<|message|><atem:function_calls>\n"
+        '<atem:invoke name="write_note">\n'
+        '<atem:parameter name="bo&#100;y">line 1\n"line 2"</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls><|eot|>"
+    )
+    parsed = parse_puli_output(raw, tools=tools)
+    assert parsed.has_protocol_tags is True
+    assert parsed.reasoning_content == "Need weather and a note."
+    assert parsed.content == "Checking both now."
+    assert len(parsed.tool_calls) == 2
+
+    tc0 = parsed.tool_calls[0]
+    assert tc0["id"].startswith("call_") and tc0["type"] == "function"
+    assert tc0["function"]["name"] == "get_weather"
+    args0 = json.loads(tc0["function"]["arguments"])
+    assert args0 == {
+        "city": " Bogota ",
+        "zip_code": "00701",
+        "days": 3,
+        "metric": True,
+        "filters": ["wind", "rain"],
+        "meta": {"src": "api"},
+        "extra": None,
+    }
+
+    tc1 = parsed.tool_calls[1]
+    assert tc1["function"]["name"] == "write_note"
+    assert json.loads(tc1["function"]["arguments"]) == {"body": 'line 1\n"line 2"'}
+
+
+def test_tools_normalize_messages_and_real_puli_chat_template():
+    from pathlib import Path
+    from f4puli.tools import normalize_messages_for_template
+
+    orig_msgs = [
+        {"role": "user", "content": "What is the weather in Madrid?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_abc123",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Madrid", "days": 2}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_abc123", "content": '{"temp_c": 21}'},
+    ]
+    norm = normalize_messages_for_template(orig_msgs)
+    assert norm[1]["tool_calls"][0]["function"]["arguments"] == {"city": "Madrid", "days": 2}
+    # Caller input must not be mutated
+    assert isinstance(orig_msgs[1]["tool_calls"][0]["function"]["arguments"], str)
+
+    with pytest.raises(ValueError, match="invalid JSON"):
+        normalize_messages_for_template(
+            [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{bad"}}],
+                }
+            ]
+        )
+
+    model_dir = Path("models/Loyal-Puli-1.5-30B")
+    if model_dir.exists():
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Fetch weather forecast.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+                        "required": ["city"],
+                    },
+                },
+            }
+        ]
+        rendered = tok.apply_chat_template(
+            norm, tools=tools, reasoning_effort="low", add_generation_prompt=True, tokenize=False
+        )
+        assert "<atem:function_calls>" in rendered
+        assert '<tool_output name="get_weather">' in rendered
+        assert rendered.endswith("<|start|>assistant")
+
+
+def test_openai_server_tool_calling_json_and_sse():
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from f4puli.server import create_server
+
+    seen_calls = []
+
+    class _ToolSession:
+        cached_ids = []
+
+        def generate_stream(self, messages, max_tokens=16, reasoning_effort="low", tools=None, response_format=None):
+            seen_calls.append({"tools": tools, "reasoning_effort": reasoning_effort, "response_format": response_format})
+            if tools:
+                raw = (
+                    "to=get_weather<|message|><atem:function_calls>\n"
+                    '<atem:invoke name="get_weather">\n'
+                    '<atem:parameter name="city">Lima</atem:parameter>\n'
+                    "</atem:invoke>\n</atem:function_calls><|eot|>"
+                )
+            else:
+                raw = "No tools used."
+            yield {"delta_text": raw, "token_id": 1, "finish_reason": None}
+            yield {
+                "delta_text": "",
+                "token_id": None,
+                "finish_reason": "stop",
+                "stats": {"prefix_hit": False, "cached_tokens": 0, "prompt_tokens": 12, "completion_tokens": 18},
+            }
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            },
+        }
+    ]
+    srv = create_server(_ToolSession(), "fast", host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # 1. Non-streaming tool call JSON
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "messages": [{"role": "user", "content": "weather?"}],
+                    "tools": tools,
+                    "chat_template_kwargs": {"reasoning_effort": "medium"},
+                }
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        res = json.loads(urllib.request.urlopen(req, timeout=5).read())
+        assert res["choices"][0]["finish_reason"] == "tool_calls"
+        tcs = res["choices"][0]["message"]["tool_calls"]
+        assert len(tcs) == 1 and tcs[0]["function"]["name"] == "get_weather"
+        assert json.loads(tcs[0]["function"]["arguments"]) == {"city": "Lima"}
+        assert seen_calls[-1]["reasoning_effort"] == "medium"
+
+        # 2. Streaming SSE tool call
+        req_sse = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "weather?"}], "tools": tools, "stream": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        body = urllib.request.urlopen(req_sse, timeout=5).read().decode("utf-8")
+        assert '"tool_calls"' in body
+        assert '"finish_reason": "tool_calls"' in body
+        assert "data: [DONE]" in body
+
+        # 3. tool_choice="none" disables tools
+        req_none = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "hi"}], "tools": tools, "tool_choice": "none"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        res_none = json.loads(urllib.request.urlopen(req_none, timeout=5).read())
+        assert res_none["choices"][0]["message"]["content"] == "No tools used."
+        assert seen_calls[-1]["tools"] is None
+
+        # 4. Malformed tools -> HTTP 400
+        req_bad = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({"messages": [{"role": "user", "content": "hi"}], "tools": "invalid"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(req_bad, timeout=5)
+        assert exc.value.code == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()

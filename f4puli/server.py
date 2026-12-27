@@ -12,6 +12,8 @@ import uuid
 
 import torch
 
+from f4puli.tools import parse_puli_output, validate_tools
+
 MODEL_ID = "loyal-puli-1.5-30b"
 
 
@@ -94,7 +96,40 @@ def make_handler(session: Any, profile_name: str, gpu_lock: threading.Lock):
                 self._send_json(400, {"error": {"message": "max_tokens must be a positive integer"}})
                 return
             stream_mode = bool(req.get("stream", False))
-            reasoning_effort = str(req.get("reasoning_effort", "low"))
+            chat_template_kwargs = req.get("chat_template_kwargs")
+            if chat_template_kwargs is None:
+                chat_template_kwargs = {}
+            elif not isinstance(chat_template_kwargs, dict):
+                self._send_json(400, {"error": {"message": "chat_template_kwargs must be an object"}})
+                return
+            reasoning_effort = str(req.get("reasoning_effort") or chat_template_kwargs.get("reasoning_effort", "low"))
+
+            try:
+                validated_tools = validate_tools(req.get("tools"))
+            except ValueError as exc:
+                self._send_json(400, {"error": {"message": str(exc)}})
+                return
+
+            tool_choice = req.get("tool_choice")
+            if tool_choice is not None and not isinstance(tool_choice, (str, dict)):
+                self._send_json(400, {"error": {"message": "tool_choice must be a string or object"}})
+                return
+            active_tools = None if tool_choice == "none" else validated_tools
+
+            response_format = req.get("response_format")
+            if response_format is not None and not isinstance(response_format, dict):
+                self._send_json(400, {"error": {"message": "response_format must be an object"}})
+                return
+
+            gen_kwargs: Dict[str, Any] = {
+                "max_tokens": max_tokens,
+                "reasoning_effort": reasoning_effort,
+            }
+            if active_tools is not None:
+                gen_kwargs["tools"] = active_tools
+            if response_format is not None:
+                gen_kwargs["response_format"] = response_format
+
             req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
 
@@ -108,59 +143,130 @@ def make_handler(session: Any, profile_name: str, gpu_lock: threading.Lock):
                         self.end_headers()
 
                         last_stats: Optional[Dict[str, Any]] = None
-                        for ev in session.generate_stream(
-                            messages, max_tokens=max_tokens, reasoning_effort=reasoning_effort
-                        ):
+                        if active_tools is None:
+                            for ev in session.generate_stream(messages, **gen_kwargs):
+                                if ev["finish_reason"] is None:
+                                    chunk = {
+                                        "id": req_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": MODEL_ID,
+                                        "choices": [
+                                            {
+                                                "index": 0,
+                                                "delta": {"content": ev["delta_text"]},
+                                                "finish_reason": None,
+                                            }
+                                        ],
+                                    }
+                                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                                    self.wfile.flush()
+                                else:
+                                    last_stats = ev.get("stats")
+                                    final_chunk = {
+                                        "id": req_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": MODEL_ID,
+                                        "choices": [
+                                            {
+                                                "index": 0,
+                                                "delta": {},
+                                                "finish_reason": ev["finish_reason"],
+                                            }
+                                        ],
+                                        "f4puli_stats": last_stats,
+                                    }
+                                    self.wfile.write(f"data: {json.dumps(final_chunk)}\n\n".encode("utf-8"))
+                                    self.wfile.write(b"data: [DONE]\n\n")
+                                    self.wfile.flush()
+                            return
+
+                        # Tool-enabled SSE: parse complete assistant turn into OpenAI delta chunks.
+                        parts: list[str] = []
+                        finish_reason = "length"
+                        for ev in session.generate_stream(messages, **gen_kwargs):
                             if ev["finish_reason"] is None:
-                                chunk = {
-                                    "id": req_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": MODEL_ID,
-                                    "choices": [
-                                        {
-                                            "index": 0,
-                                            "delta": {"content": ev["delta_text"]},
-                                            "finish_reason": None,
-                                        }
-                                    ],
-                                }
-                                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                                self.wfile.flush()
+                                parts.append(ev["delta_text"])
                             else:
+                                finish_reason = ev["finish_reason"]
                                 last_stats = ev.get("stats")
-                                final_chunk = {
-                                    "id": req_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": MODEL_ID,
-                                    "choices": [
-                                        {
-                                            "index": 0,
-                                            "delta": {},
-                                            "finish_reason": ev["finish_reason"],
-                                        }
-                                    ],
-                                    "f4puli_stats": last_stats,
+                        parsed = parse_puli_output("".join(parts), tools=active_tools)
+                        if parsed.content:
+                            content_chunk = {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": MODEL_ID,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"role": "assistant", "content": parsed.content},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                            self.wfile.write(f"data: {json.dumps(content_chunk)}\n\n".encode("utf-8"))
+                        for idx, tc in enumerate(parsed.tool_calls):
+                            tc_chunk = {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": MODEL_ID,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [
+                                                {
+                                                    "index": idx,
+                                                    "id": tc["id"],
+                                                    "type": "function",
+                                                    "function": tc["function"],
+                                                }
+                                            ]
+                                        },
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                            self.wfile.write(f"data: {json.dumps(tc_chunk)}\n\n".encode("utf-8"))
+                        final_chunk = {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": MODEL_ID,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {},
+                                    "finish_reason": "tool_calls" if parsed.tool_calls else finish_reason,
                                 }
-                                self.wfile.write(f"data: {json.dumps(final_chunk)}\n\n".encode("utf-8"))
-                                self.wfile.write(b"data: [DONE]\n\n")
-                                self.wfile.flush()
+                            ],
+                            "f4puli_stats": last_stats,
+                        }
+                        self.wfile.write(f"data: {json.dumps(final_chunk)}\n\n".encode("utf-8"))
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
                         return
 
                     parts = []
                     finish_reason = "length"
                     last_stats = None
-                    for ev in session.generate_stream(
-                        messages, max_tokens=max_tokens, reasoning_effort=reasoning_effort
-                    ):
+                    for ev in session.generate_stream(messages, **gen_kwargs):
                         if ev["finish_reason"] is None:
                             parts.append(ev["delta_text"])
                         else:
                             finish_reason = ev["finish_reason"]
                             last_stats = ev.get("stats")
 
-                    text = "".join(parts)
+                    parsed = parse_puli_output("".join(parts), tools=active_tools)
+                    message: Dict[str, Any] = {"role": "assistant", "content": parsed.content}
+                    if parsed.reasoning_content:
+                        message["reasoning_content"] = parsed.reasoning_content
+                    if parsed.tool_calls:
+                        message["tool_calls"] = parsed.tool_calls
+                        finish_reason = "tool_calls"
                     stats = last_stats or {}
                     self._send_json(
                         200,
@@ -172,7 +278,7 @@ def make_handler(session: Any, profile_name: str, gpu_lock: threading.Lock):
                             "choices": [
                                 {
                                     "index": 0,
-                                    "message": {"role": "assistant", "content": text},
+                                    "message": message,
                                     "finish_reason": finish_reason,
                                 }
                             ],

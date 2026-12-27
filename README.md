@@ -11,7 +11,7 @@ Open-source research lab and optimized CUDA runner for **`LoyalAI/Loyal-Puli-1.5
 - **Best-quality 131K dense (`tq3` Hadamard-128 3-bit, `N=0, head=GPU`):** **`17.79–17.84 tok/s`** decode, **`105.6 tok/s`** prefill, **`7.148 / 7.371 GB`** VRAM, **`1,647 MiB`** RSS — **`4/4` needles, `5/5` budget items, `TOTAL: 1035` exact** on real 16K evaluation.
 - **256K dense in 8 GB (`tq3`, `N=4, head=GPU`):** **`11.21 tok/s`** decode, **`77.5 tok/s`** prefill (`20.4×` vs M2 `0.55`), **`7.264 / 7.502 GB`** VRAM.
 - **1M native context (`1,048,576` tokens, `shadow_int4` + C/OpenMP gather):** **`14.94 tok/s`** decode, **`144.5 tok/s`** encode, **`6.942 / 7.160 GB`** VRAM, **`5.65 GB`** RSS.
-- **Verified quality & tests:** **`53/53`** GPU tests passing via `pytest`.
+- **Verified quality & tests:** **`56/56`** GPU tests passing via `pytest`.
 
 ## Target Hardware & Measured Constraints
 
@@ -78,9 +78,10 @@ python serve.py --profile dense131k --port 8000
   - `prefix_cache.py`: Multi-turn `PrefixSession` with LCP rollback and `PROFILE_PRESETS`.
   - `speculative.py`: Lossless n-gram `PromptLookupDrafter` and CUDA-Graph verification loop.
   - `fast_ops.py`: Fast linear/attention wrappers bridging packed weights and custom kernels.
-  - `server.py`: Threading HTTP/SSE handler with input validation and GPU serialization lock.
+  - `server.py`: Threading HTTP/SSE handler with input validation, OpenAI Tool Calling (`tools`, `tool_choice`, `tool_calls`, `response_format`), and GPU serialization lock.
+  - `tools.py`: Pure-stdlib OpenAI Tool Calling parser (`<atem:function_calls>`), parallel call support, schema-aware argument coercion, and `chat_template.jinja` message normalization.
 - `docs/`: [audit.md](docs/audit.md), [benchmarks.md](docs/benchmarks.md), [optimization_techniques.md](docs/optimization_techniques.md).
-- `tests/test_f4puli.py`: Comprehensive unit, parity, CUDA Graph, and server test suite (`53/53 PASSED`).
+- `tests/test_f4puli.py`: Comprehensive unit, parity, CUDA Graph, tool-calling, and server test suite (`56/56 PASSED`).
 - `pyproject.toml` & `.gitattributes`: Packaging metadata, `pytest`/`ruff` config, and LF line-ending normalization.
 
 ## Roadmap
