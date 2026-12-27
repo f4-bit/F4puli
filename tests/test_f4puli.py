@@ -1209,3 +1209,61 @@ def test_tq3_natural_layout_decode_parity_and_graph():
     ).transpose(1, 2)
     rel_g = float((out_g.float() - ref_4097).norm() / ref_4097.norm().clamp_min(1e-6))
     assert rel_g < 8e-3, rel_g
+
+
+def test_global_kv_batch_dyn_cuda_graph_tq3():
+    _require_cuda()
+    from f4puli.kv_cache import _dequantize_kv_tq3
+
+    torch.manual_seed(2031)
+    b_sz = 6
+    limit = 128
+    scale = 1.0 / (128 ** 0.5)
+    gc = GlobalKVCache(limit=limit, num_kv_heads=2, head_dim=128, dtype_mode="tq3", device=DEVICE, use_triton=True)
+    gc.fill_synthetic(10, seed=5)
+
+    q_buf = torch.randn((1, b_sz, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    k_buf = torch.randn((1, b_sz, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    v_buf = torch.randn((1, b_sz, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    pos_buf = torch.tensor([10], dtype=torch.int32, device=DEVICE)
+    out_buf = torch.empty_like(q_buf)
+    om = torch.empty((b_sz, 2, 4, 16), dtype=torch.float32, device=DEVICE)
+    ol = torch.empty((b_sz, 2, 4, 16), dtype=torch.float32, device=DEVICE)
+    oa = torch.empty((b_sz, 2, 4, 16, 128), dtype=torch.float32, device=DEVICE)
+
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        gc.update_batch_dyn(pos_buf, k_buf, v_buf)
+        gc.attend_batch_dyn(q_buf, pos_buf, scale=scale, num_splits=4, out_m=om, out_l=ol, out_acc=oa, out=out_buf)
+    torch.cuda.current_stream().wait_stream(side)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gc.update_batch_dyn(pos_buf, k_buf, v_buf)
+        gc.attend_batch_dyn(q_buf, pos_buf, scale=scale, num_splits=4, out_m=om, out_l=ol, out_acc=oa, out=out_buf)
+
+    for pos in (10, 16):
+        kn = torch.randn((1, b_sz, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        vn = torch.randn((1, b_sz, 2, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        qn = torch.randn((1, b_sz, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+        k_buf.copy_(kn)
+        v_buf.copy_(vn)
+        q_buf.copy_(qn)
+        pos_buf.fill_(pos)
+        graph.replay()
+
+        end = pos + b_sz
+        k_dq = _dequantize_kv_tq3(gc.k[:, :, :, :end, :], gc.k_scale[:, :, :end, :], gc.k_min[:, :, :end, :], torch.float32)
+        v_dq = _dequantize_kv_tq3(gc.v[:, :, :, :end, :], gc.v_scale[:, :, :end, :], gc.v_min[:, :, :end, :], torch.float32)
+        for t in range(b_sz):
+            t_len = pos + t + 1
+            ref_t = F.scaled_dot_product_attention(
+                qn[:, t : t + 1].transpose(1, 2).float(),
+                k_dq[:, :t_len].transpose(1, 2),
+                v_dq[:, :t_len].transpose(1, 2),
+                enable_gqa=True,
+                scale=scale,
+            ).transpose(1, 2)
+            rel = float((out_buf[:, t : t + 1].float() - ref_t).norm() / ref_t.norm().clamp_min(1e-6))
+            assert rel < 8e-3, (pos, t, rel)

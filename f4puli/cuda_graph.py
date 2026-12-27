@@ -458,13 +458,15 @@ class SpeculativeGraphRunner:
         num_layers = len(self.model.layers)
         if stream.streamer.offloaded_indices or isinstance(self.head, ChunkedHead):
             raise ValueError("SpeculativeGraphRunner requires offload_layers == 0 and head on GPU")
-        if stream.kv_dtype not in ("fp8", "int8"):
-            raise ValueError("SpeculativeGraphRunner requires fp8 or int8 dense global KV cache")
+        if stream.kv_dtype not in ("fp8", "int8", "tq3"):
+            raise ValueError("SpeculativeGraphRunner requires fp8, int8, or tq3 dense global KV cache")
 
         if stream.end <= 8192:
             self.num_splits = 16
         elif stream.end <= 65536:
             self.num_splits = 32
+        elif stream.kv_dtype == "tq3":
+            self.num_splits = 128
         else:
             self.num_splits = 64
 

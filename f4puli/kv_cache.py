@@ -504,8 +504,15 @@ class GlobalKVCache:
 
     def update_batch_dyn(self, pos_buf: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:
         """CUDA-Graph-safe B-token quantized write starting at GPU pos_buf[0]."""
+        if self.dtype_mode == "tq3":
+            from f4puli.flash_kv import flash_kv_write_batch_tq3_dyn
+
+            flash_kv_write_batch_tq3_dyn(
+                pos_buf, k, v, self.k, self.k_scale, self.k_min, self.v, self.v_scale, self.v_min
+            )
+            return
         if self.dtype_mode not in ("fp8", "int8"):
-            raise ValueError("update_batch_dyn requires fp8 or int8 kv cache")
+            raise ValueError("update_batch_dyn requires fp8, int8, or tq3 kv cache")
         from f4puli.flash_kv import flash_kv_write_batch_dyn
 
         flash_kv_write_batch_dyn(pos_buf, k, v, self.k, self.k_scale, self.v, self.v_scale)
@@ -522,8 +529,27 @@ class GlobalKVCache:
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """CUDA-Graph-safe B-token FlashDecoding starting at GPU pos_buf[0]."""
+        if self.dtype_mode == "tq3":
+            from f4puli.flash_kv import flash_kv_attend_batch_tq3_dyn
+
+            return flash_kv_attend_batch_tq3_dyn(
+                q,
+                self.k,
+                self.k_scale,
+                self.k_min,
+                self.v,
+                self.v_scale,
+                self.v_min,
+                pos_buf=pos_buf,
+                scale=scale,
+                num_splits=num_splits,
+                out_m=out_m,
+                out_l=out_l,
+                out_acc=out_acc,
+                out=out,
+            )
         if self.dtype_mode not in ("fp8", "int8"):
-            raise ValueError("attend_batch_dyn requires fp8 or int8 kv cache")
+            raise ValueError("attend_batch_dyn requires fp8, int8, or tq3 kv cache")
         from f4puli.flash_kv import flash_kv_attend_batch_dyn
 
         return flash_kv_attend_batch_dyn(

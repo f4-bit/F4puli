@@ -566,3 +566,26 @@ Se fusionaron ambas ramas ganadoras en `main` (conservando `origin/exp/shadow-qu
 ### D. Conclusión técnica
 - `tq3` en DRAM fría ya cuesta **`~5.92–6.22 ms/tok`** en `131K`, frente a **`4.29 ms/tok`** de `fp8` saturando **`206.5 GB/s`** (~100% del BW sostenido actual). Solo quedan **`~2 ms/tok`** (`~+0.6 tok/s`) de margen optimizable dentro de la atención `tq3`.
 - La siguiente palanca real para superar **`~18 tok/s`** en `131K` denso son los **pesos ternarios (`5.69 GB` `base-3`)** o **decodificación especulativa multi-token (`B=K+1`)**.
+
+---
+
+## 22. Rama `exp/spec-tq3-long` — Decodificación especulativa `B=K+1` sobre `tq3`
+
+### A. Cambios implementados (`51/51 PASSED` en `12.19s`)
+- `f4puli/flash_kv.py`: nuevos kernels `_global_kv_write_batch_tq3_dyn` y `_flash_kv_decode_splitk_batch_tq3_dyn` (+ wrappers `flash_kv_write_batch_tq3_dyn` y `flash_kv_attend_batch_tq3_dyn`) en layout natural `(1, kv_heads, 3, L, 16)` con `BLOCK_N=64, num_warps=4, num_stages=1` y máscara causal `n_idx <= pos_start + t`.
+- `f4puli/kv_cache.py`: soporte `tq3` en `GlobalKVCache.update_batch_dyn` y `GlobalKVCache.attend_batch_dyn`.
+- `f4puli/cuda_graph.py`: `SpeculativeGraphRunner` acepta `kv_dtype="tq3"` y usa `num_splits=128` cuando `end > 65536`.
+- `tests/test_f4puli.py`: nuevo test `test_global_kv_batch_dyn_cuda_graph_tq3` (`B=6`, paridad causal vs SDPA FP32 + captura/replay `CUDAGraph`).
+- Verificación directa `batch_dyn` (`B=6`) vs `decode_dyn` (`B=1`) a **`L=131,072, NS=128`**: **`rel = 0.0` a `3.505e-04`**, **`max_abs <= 3.81e-06`**.
+
+### B. Benchmarks end-to-end (`tq3`, `N=0, head=GPU`, `CODE_PROMPT` `339` tok, `96` gen tok)
+*Relojes observados: `1890 MHz SM / 7001 MHz mem` al inicio, `2625 MHz SM / 8001 MHz mem` al cierre.*
+
+| Contexto (`synth_fill`) | Modo | Decode (`tok/s`) | `tok/step` | Aceptación | `VRAM` (`alloc / res.`) | `RSS` (MiB) | `exact_match` |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| **`0`** (`339` tok) | `none` (`B=1`) | `19.86` | `1.00` | — | `6.692 / 6.864 GB` | `1,764.7` | — |
+| **`0`** (`339` tok) | **`ngram k=5`** | **`44.79`** (**`2.26×`**) | **`4.80`** | **`93.8%`** | **`6.709 / 6.820 GB`** | `1,863.9` | **`96/96`** |
+| `130,573` (`~131K` sintético) | `none` (`B=1`) | `17.52` | `1.00` | — | `7.097 / 7.313 GB` | `1,897.4` | — |
+| `130,573` (`~131K` sintético) | `ngram k=5` | `15.83` | `1.50` | `30.7%` | `7.113 / 7.254 GB` | `1,937.5` | `1/96`* |
+
+*\*En `synth_fill=130,573`, los 130K vectores KV aleatorios diluyen la atención y convierten el siguiente argmax en un empate sensible al redondeo BF16 entre `B=1` y `B=6`; la paridad del kernel `tq3 batch_dyn` a `131K, NS=128` sí está verificada (`rel <= 3.5e-4`). En código real sin ruido aleatorio (`synth_fill=0`), el resultado es **100% lossless (`96/96` exactos) y `44.79 tok/s` (`2.26×`)**.*
