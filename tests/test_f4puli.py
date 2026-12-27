@@ -1152,3 +1152,60 @@ def test_packed_matrix_placeholder_exposes_m_and_k_dim():
     })
     assert ph.m == 32
     assert ph.k_dim == 512
+
+
+def test_tq3_natural_layout_decode_parity_and_graph():
+    _require_cuda()
+    from f4puli.kv_cache import _dequantize_kv_tq3
+
+    torch.manual_seed(2029)
+    scale = 1.0 / (128 ** 0.5)
+    limit = 4100
+    gc = GlobalKVCache(limit=limit, num_kv_heads=2, head_dim=128, dtype_mode="tq3", device=DEVICE, use_triton=True)
+    gc.fill_synthetic(4097, seed=17)
+
+    q = torch.randn((1, 1, 32, 128), device=DEVICE, dtype=torch.bfloat16) * 0.5
+    pos_buf = torch.zeros((1,), dtype=torch.int32, device=DEVICE)
+
+    k_dq = _dequantize_kv_tq3(gc.k[:, :, :, :4097, :], gc.k_scale[:, :, :4097, :], gc.k_min[:, :, :4097, :], torch.float32)
+    v_dq = _dequantize_kv_tq3(gc.v[:, :, :, :4097, :], gc.v_scale[:, :, :4097, :], gc.v_min[:, :, :4097, :], torch.float32)
+
+    for num_splits in (16, 128):
+        om = torch.empty((2, num_splits, 16), dtype=torch.float32, device=DEVICE)
+        ol = torch.empty((2, num_splits, 16), dtype=torch.float32, device=DEVICE)
+        oa = torch.empty((2, num_splits, 16, 128), dtype=torch.float32, device=DEVICE)
+        out_g = torch.empty_like(q)
+
+        for length in (1, 37, 513, 4097):
+            pos_buf.fill_(length - 1)
+            gc.attend_decode_dyn(q, pos_buf, scale=scale, num_splits=num_splits, out_m=om, out_l=ol, out_acc=oa, out=out_g)
+            ref = F.scaled_dot_product_attention(
+                q.transpose(1, 2).float(), k_dq[:, :length].transpose(1, 2), v_dq[:, :length].transpose(1, 2),
+                enable_gqa=True, scale=scale,
+            ).transpose(1, 2)
+            rel = float((out_g.float() - ref).norm() / ref.norm().clamp_min(1e-6))
+            assert rel < 8e-3, (num_splits, length, rel)
+
+    # CUDA Graph capture & replay check (NS=128)
+    num_splits = 128
+    om = torch.empty((2, num_splits, 16), dtype=torch.float32, device=DEVICE)
+    ol = torch.empty((2, num_splits, 16), dtype=torch.float32, device=DEVICE)
+    oa = torch.empty((2, num_splits, 16, 128), dtype=torch.float32, device=DEVICE)
+    out_g = torch.empty_like(q)
+    pos_buf.fill_(512)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        gc.attend_decode_dyn(q, pos_buf, scale=scale, num_splits=num_splits, out_m=om, out_l=ol, out_acc=oa, out=out_g)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gc.attend_decode_dyn(q, pos_buf, scale=scale, num_splits=num_splits, out_m=om, out_l=ol, out_acc=oa, out=out_g)
+    pos_buf.fill_(4096)
+    graph.replay()
+    ref_4097 = F.scaled_dot_product_attention(
+        q.transpose(1, 2).float(), k_dq.transpose(1, 2), v_dq.transpose(1, 2),
+        enable_gqa=True, scale=scale,
+    ).transpose(1, 2)
+    rel_g = float((out_g.float() - ref_4097).norm() / ref_4097.norm().clamp_min(1e-6))
+    assert rel_g < 8e-3, rel_g

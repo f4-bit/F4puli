@@ -42,6 +42,8 @@ class DecodeGraphRunner:
             self.num_splits = 16
         elif stream.end <= 65536:
             self.num_splits = 32
+        elif stream.kv_dtype == "tq3":
+            self.num_splits = 128
         else:
             self.num_splits = 64
 

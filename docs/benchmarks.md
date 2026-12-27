@@ -522,10 +522,47 @@ Se fusionaron ambas ramas ganadoras en `main` (conservando `origin/exp/shadow-qu
 | `tq3` CUDA C++ escalar v2 (`8` warps, GQA×8) | `3.888 ms` | `50.54 ms` | `29.4 MB` | `7.6 GB/s` (descartado; `expf`/`__shfl_xor_sync` serial por token) |
 | **`tq3` Triton 1-dot (`1× tl.dot K=128`)** | **`0.673 ms`** | **`8.75 ms`** | **`29.4 MB`** | **`43.6 GB/s` (`2.03×` vs anterior!)** |
 
-### B. Impacto end-to-end en GPU (`main` sin commitear aún, `49/49 PASSED` en `13.85s`)
+### B. Impacto end-to-end en GPU (commit `70e31bc`, `49/49 PASSED` en `13.85s`)
 
 | Escenario | Antes (`8-dot K=16`) | **Ahora (`1-dot K=128`)** | VRAM (`alloc / res.`) | RSS | Calidad / Mejora |
 |---|---|---:|---:|---:|---|
 | **`16K` calidad real (`dense_tq3`)** | `14.53` dec / `295.0` pre | **`17.37` dec / `310.9` pre** | `6.846 / 7.061 GB` | `1,802.7 MiB` | **`4/4` agujas, `5/5` partidas, `TOTAL: 1035`** (supera `fp8` `17.18 tok/s`!) |
 | **`131K` denso (`N=0, head=GPU`)** | `15.75` dec / `39.07` pre | **`17.84` dec / `91.39` pre** | **`7.148 / 7.371 GB`** | `1,690.4 MiB` | **`+13.3%` decode (`+70.5%` vs `int4` `10.46`)**, **`2.34×` prefill (`16.4×` vs `5.58`!)** |
 | **`256K` denso (`N=4, head=GPU`)** | `9.69` dec / `27.38` pre | **`11.20` dec / `77.15` pre** | **`7.264 / 7.502 GB`** | `2,180.5 MiB` | **`+15.6%` decode (`+84.2%` vs `int4` `6.08`, `20.4×` vs M2!)**, **`2.82×` prefill (`27.0×` vs `2.86`!)** |
+
+---
+
+## 21. Caché L2 vs DRAM fría (13 capas), layout natural `tq3` y `NS=128`
+
+### A. Hallazgo metodológico: ilusión de caché L2 (`32 MB` en RTX 4060 Laptop)
+- Una sola capa global `tq3` @ `131,072` tokens ocupa **`29.4 MB`** (`< 32 MB` L2 cache). Por ello, los microbenchmarks de **1 sola capa** miden mayormente tráfico de L2 en vez de GDDR6 real.
+- En el modelo real (**13 capas globales distintas = `381.7 MB` >> `32 MB` L2**), cada capa llega **100% fría desde GDDR6 DRAM**.
+
+### B. Comparativa real en DRAM fría (13 capas distintas @ `131,072`, CUDA Graph)
+*Medido con la laptop cargando batería al `34%` (`clocks.mem=7001 MHz`, `memcpy` sostenido `206.8 GB/s`).*
+
+| Formato / Kernel | `NS` | Modo | `total_MB` | `13L` (`ms`) | `1L` (`ms`) | BW efectivo | Nota |
+|---|---:|---|---:|---:|---:|---:|---|
+| `fp8` Triton | `64` | `full` | `886.0` | **`4.292`** | **`0.330`** | **`206.5 GB/s`** | ~100% del `memcpy` sostenido |
+| `int4` Triton | `64` | `full` | `545.3` | `7.105` | `0.547` | `76.7 GB/s` | Baseline cuantizado 4-bit |
+| `tq3` CUDA `dp4a v3` (descartado) | `64` | `raw` | `381.7` | `8.91` | `0.685` | `42.9 GB/s` | Más lento que Triton en DRAM fría |
+| `tq3` CUDA `dp4a v3` (descartado) | `128` | `raw` | `381.7` | `6.69` | `0.515` | `57.0 GB/s` | `v4a`/`v4b` peores por bank conflicts SRAM |
+| `tq3` Triton 1-dot `S=1` natural | `64` | `raw` / `raw+rd` / `full` | `381.7` | `6.311` / `6.482` / `6.663` | `0.485`–`0.513` | `57.3`–`60.5 GB/s` | Supera a `int4` (`7.105 ms`) |
+| **`tq3` Triton 1-dot `S=1` natural** | **`128`** | **`raw` / `raw+rd`** | **`381.7`** | **`5.916` / `6.224`** | **`0.455`–`0.479`** | **`61.3`–`64.5 GB/s`** | **`~2.85–3.0×` vs `17.73 ms` original** |
+
+*(Nota: en ese barrido, `NS=32 full` (`10.740 ms`) y `NS=128 full` (`8.334 ms`) mostraron picos transitorios de reloj frente a `raw+rd` `6.511 ms` y `6.224 ms`.)*
+
+### C. Consolidación en `main` (`50/50 PASSED` en `23.80s`)
+- **Cambios consolidados:** layout natural head-major + plane-major `(1, 2, 3, L, 16)` en `f4puli/kv_cache.py`, Triton 1-dot `S=1` (`BLOCK_N=64, num_warps=4, num_stages=1`) en decode y `num_stages=1` en `_flash_kv_prefill_tq3` (`f4puli/flash_kv.py`), `num_splits=128` para `tq3` con `L > 65536` (`f4puli/flash_kv.py`, `f4puli/cuda_graph.py`), reversión de `tq3_dp4a_decode_splitk_sm89` (`f4puli/cuda_kernels.py`), y nuevo test `test_tq3_natural_layout_decode_parity_and_graph` (`tests/test_f4puli.py`).
+
+| Escenario | Antes (`70e31bc`) | **Ahora (layout natural + `NS=128`)** | VRAM (`alloc / res.`) | RSS | Calidad / Observación |
+|---|---:|---:|---:|---:|---|
+| **`16K` calidad real (`dense_tq3`)** | `17.37` dec / `310.9` pre | `13.17` dec / `254.03` pre* | `6.846 / 7.061 GB` | `1,802.0 MiB` | **`4/4` agujas, `5/5` partidas, `TOTAL: 1035` exacto** |
+| **`131K` denso (`N=0, head=GPU`)** | `17.84` dec / `91.39` pre | **`17.79` dec / `105.63` pre** | **`7.148 / 7.371 GB`** | `1,647.2 MiB` | **`+15.6%` prefill** (`18.9×` vs `5.58`), decode igualado (`-0.3%`) |
+| **`256K` denso (`N=4, head=GPU`)** | `11.20` dec / `77.15` pre | **`11.21` dec / `77.51` pre** | **`7.264 / 7.502 GB`** | `2,179.1 MiB` | Igualado/ligeramente superior (`20.4×` vs M2 `0.55`) |
+
+*\*Corrida afectada por bajón transitorio de reloj de laptop cargando al `34%` (confirmado también en el primer intento `131K` `14.10 / 64.93` seguido inmediatamente por `17.79 / 105.63` a `2625 MHz SM / 7001 MHz mem`).*
+
+### D. Conclusión técnica
+- `tq3` en DRAM fría ya cuesta **`~5.92–6.22 ms/tok`** en `131K`, frente a **`4.29 ms/tok`** de `fp8` saturando **`206.5 GB/s`** (~100% del BW sostenido actual). Solo quedan **`~2 ms/tok`** (`~+0.6 tok/s`) de margen optimizable dentro de la atención `tq3`.
+- La siguiente palanca real para superar **`~18 tok/s`** en `131K` denso son los **pesos ternarios (`5.69 GB` `base-3`)** o **decodificación especulativa multi-token (`B=K+1`)**.

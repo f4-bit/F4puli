@@ -16,7 +16,13 @@ TQ3_GROUP_SIZE = 64
 
 
 def _quantize_kv_tq3(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Rotate [1, seq, kv_heads, 128] with Hadamard-128 and pack as 3 bit-planes x 16B + group-64 (scale, min)."""
+    """Rotate [1, seq, kv_heads, 128] with Hadamard-128 into natural head-major + plane-major layout.
+
+    Returns:
+      packed: (1, kv_heads, 3, seq, 16) uint8 where bit b of byte i encodes element (8*i + b)
+      scale : (1, kv_heads, seq, 2) bfloat16
+      zp    : (1, kv_heads, seq, 2) bfloat16
+    """
     from f4puli.flash_kv import had128
 
     b, seq, h, d = x.shape
@@ -28,17 +34,22 @@ def _quantize_kv_tq3(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch
     scale = ((xmax - xmin) / 7.0).clamp_(min=1e-6).to(torch.bfloat16)
     zp = xmin.to(torch.bfloat16)
     q_int = ((xr - zp.float()) / scale.float()).round().clamp(0.0, 7.0).to(torch.uint8)
-    u = q_int.view(b, seq, h, 8, 16)
+    u = q_int.view(b, seq, h, 16, 8)
     b0 = torch.zeros((b, seq, h, 16), dtype=torch.uint8, device=x.device)
     b1 = torch.zeros_like(b0)
     b2 = torch.zeros_like(b0)
-    for k in range(8):
-        uk = u[..., k, :]
-        b0 |= (uk & 1) << k
-        b1 |= ((uk >> 1) & 1) << k
-        b2 |= ((uk >> 2) & 1) << k
-    packed = torch.cat((b0, b1, b2), dim=-1).contiguous()
-    return packed, scale.squeeze(-1).contiguous(), zp.squeeze(-1).contiguous()
+    for bit in range(8):
+        ub = u[..., bit]
+        b0 |= (ub & 1) << bit
+        b1 |= ((ub >> 1) & 1) << bit
+        b2 |= ((ub >> 2) & 1) << bit
+    # (b, seq, h, 3, 16) -> (b, h, 3, seq, 16)
+    packed = torch.stack((b0, b1, b2), dim=3).permute(0, 2, 3, 1, 4).contiguous()
+    return (
+        packed,
+        scale.squeeze(-1).permute(0, 2, 1, 3).contiguous(),
+        zp.squeeze(-1).permute(0, 2, 1, 3).contiguous(),
+    )
 
 
 def _dequantize_kv_tq3(
@@ -49,14 +60,17 @@ def _dequantize_kv_tq3(
 ) -> torch.Tensor:
     from f4puli.flash_kv import had128
 
-    b, seq, h, _ = q_packed.shape
-    b0 = q_packed[..., 0:16]
-    b1 = q_packed[..., 16:32]
-    b2 = q_packed[..., 32:48]
-    u = torch.empty((b, seq, h, 8, 16), dtype=torch.float32, device=q_packed.device)
-    for k in range(8):
-        u[..., k, :] = (((b0 >> k) & 1) | (((b1 >> k) & 1) << 1) | (((b2 >> k) & 1) << 2)).to(torch.float32)
-    xr = u.view(b, seq, h, 2, TQ3_GROUP_SIZE) * scale.float().unsqueeze(-1) + zp.float().unsqueeze(-1)
+    b, h, _, seq, _ = q_packed.shape
+    p = q_packed.permute(0, 3, 1, 2, 4)  # (b, seq, h, 3, 16)
+    b0 = p[..., 0, :]
+    b1 = p[..., 1, :]
+    b2 = p[..., 2, :]
+    u = torch.empty((b, seq, h, 16, 8), dtype=torch.float32, device=q_packed.device)
+    for bit in range(8):
+        u[..., bit] = (((b0 >> bit) & 1) | (((b1 >> bit) & 1) << 1) | (((b2 >> bit) & 1) << 2)).to(torch.float32)
+    sc = scale.permute(0, 2, 1, 3).float().unsqueeze(-1)
+    z = zp.permute(0, 2, 1, 3).float().unsqueeze(-1)
+    xr = u.view(b, seq, h, 2, TQ3_GROUP_SIZE) * sc + z
     return had128(xr.view(b, seq, h, 128)).to(out_dtype)
 
 
@@ -164,9 +178,9 @@ class GlobalKVCache:
             self.k_min: Optional[torch.Tensor] = None
             self.v_min: Optional[torch.Tensor] = None
         elif dtype_mode == "tq3":
-            self.k = torch.empty((1, self.limit, self.num_kv_heads, 48), dtype=torch.uint8, device=device)
-            self.v = torch.empty((1, self.limit, self.num_kv_heads, 48), dtype=torch.uint8, device=device)
-            g_shape = (1, self.limit, self.num_kv_heads, 2)
+            self.k = torch.empty((1, self.num_kv_heads, 3, self.limit, 16), dtype=torch.uint8, device=device)
+            self.v = torch.empty((1, self.num_kv_heads, 3, self.limit, 16), dtype=torch.uint8, device=device)
+            g_shape = (1, self.num_kv_heads, self.limit, 2)
             self.k_scale = torch.empty(g_shape, dtype=torch.bfloat16, device=device)
             self.v_scale = torch.empty(g_shape, dtype=torch.bfloat16, device=device)
             self.k_min = torch.empty(g_shape, dtype=torch.bfloat16, device=device)
@@ -204,12 +218,12 @@ class GlobalKVCache:
         elif self.dtype_mode == "tq3":
             kq, ks, km = _quantize_kv_tq3(k)
             vq, vs, vm = _quantize_kv_tq3(v)
-            self.k[:, pos : pos + size].copy_(kq)
-            self.k_scale[:, pos : pos + size].copy_(ks)
-            self.k_min[:, pos : pos + size].copy_(km)
-            self.v[:, pos : pos + size].copy_(vq)
-            self.v_scale[:, pos : pos + size].copy_(vs)
-            self.v_min[:, pos : pos + size].copy_(vm)
+            self.k[:, :, :, pos : pos + size, :].copy_(kq)
+            self.k_scale[:, :, pos : pos + size, :].copy_(ks)
+            self.k_min[:, :, pos : pos + size, :].copy_(km)
+            self.v[:, :, :, pos : pos + size, :].copy_(vq)
+            self.v_scale[:, :, pos : pos + size, :].copy_(vs)
+            self.v_min[:, :, pos : pos + size, :].copy_(vm)
         elif self.dtype_mode == "int4":
             kq, ks, km = _quantize_kv_int4(k)
             vq, vs, vm = _quantize_kv_int4(v)
@@ -355,10 +369,10 @@ class GlobalKVCache:
 
             if self.dtype_mode == "tq3":
                 k_chunk = _dequantize_kv_tq3(
-                    self.k[:, c_start:c_end], self.k_scale[:, c_start:c_end], self.k_min[:, c_start:c_end], torch.float32
+                    self.k[:, :, :, c_start:c_end, :], self.k_scale[:, :, c_start:c_end, :], self.k_min[:, :, c_start:c_end, :], torch.float32
                 )
                 v_chunk = _dequantize_kv_tq3(
-                    self.v[:, c_start:c_end], self.v_scale[:, c_start:c_end], self.v_min[:, c_start:c_end], torch.float32
+                    self.v[:, :, :, c_start:c_end, :], self.v_scale[:, :, c_start:c_end, :], self.v_min[:, :, c_start:c_end, :], torch.float32
                 )
             elif self.dtype_mode == "int4":
                 k_chunk = _dequantize_kv_int4(

@@ -1219,97 +1219,69 @@ def _global_kv_write_tq3_dyn(
     V_m,
     PosPtr,
     in_s_h,
-    kv_s_l,
-    kv_s_h,
-    s_s_l,
+    k_s_h,
+    k_s_p,
+    k_s_l,
     s_s_h,
+    s_s_l,
     s_s_g,
 ):
-    """Pack one rotated token [1, 1, kv_heads, 128] into 3 bit-planes x 16 bytes + 2 groups of (scale, min)."""
+    """Pack one rotated token [1, 1, kv_heads, 128] into natural head-major + plane-major layout.
+
+    bit b of byte i encodes element (8*i + b); K_q/V_q shape: (1, kv_heads, 3, L, 16) uint8.
+    """
     pos = tl.load(PosPtr)
     kv_h = tl.program_id(0)
-    offs_j = tl.arange(0, 16)
+    offs_i = tl.arange(0, 16)
+    offs_b = tl.arange(0, 8)
     base_in = kv_h * in_s_h
+    elem_idx = offs_i[:, None] * 8 + offs_b[None, :]
+    g0_mask = offs_i[:, None] < 8
+    g1_mask = ~g0_mask
 
     # --- K ---
-    k0 = tl.load(K_rot + base_in + 0 * 16 + offs_j).to(tl.float32)
-    k1 = tl.load(K_rot + base_in + 1 * 16 + offs_j).to(tl.float32)
-    k2 = tl.load(K_rot + base_in + 2 * 16 + offs_j).to(tl.float32)
-    k3 = tl.load(K_rot + base_in + 3 * 16 + offs_j).to(tl.float32)
-    k4 = tl.load(K_rot + base_in + 4 * 16 + offs_j).to(tl.float32)
-    k5 = tl.load(K_rot + base_in + 5 * 16 + offs_j).to(tl.float32)
-    k6 = tl.load(K_rot + base_in + 6 * 16 + offs_j).to(tl.float32)
-    k7 = tl.load(K_rot + base_in + 7 * 16 + offs_j).to(tl.float32)
-
-    km0 = tl.minimum(tl.minimum(tl.min(k0, 0), tl.min(k1, 0)), tl.minimum(tl.min(k2, 0), tl.min(k3, 0)))
-    kM0 = tl.maximum(tl.maximum(tl.max(k0, 0), tl.max(k1, 0)), tl.maximum(tl.max(k2, 0), tl.max(k3, 0)))
+    k_all = tl.load(K_rot + base_in + elem_idx).to(tl.float32)
+    km0 = tl.min(tl.where(g0_mask, k_all, 1e30))
+    kM0 = tl.max(tl.where(g0_mask, k_all, -1e30))
     ks0 = tl.maximum((kM0 - km0) / 7.0, 1e-6)
-    km1 = tl.minimum(tl.minimum(tl.min(k4, 0), tl.min(k5, 0)), tl.minimum(tl.min(k6, 0), tl.min(k7, 0)))
-    kM1 = tl.maximum(tl.maximum(tl.max(k4, 0), tl.max(k5, 0)), tl.maximum(tl.max(k6, 0), tl.max(k7, 0)))
+    km1 = tl.min(tl.where(g1_mask, k_all, 1e30))
+    kM1 = tl.max(tl.where(g1_mask, k_all, -1e30))
     ks1 = tl.maximum((kM1 - km1) / 7.0, 1e-6)
+    k_min_m = tl.where(g0_mask, km0, km1)
+    k_sc_m = tl.where(g0_mask, ks0, ks1)
+    ku = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((k_all - k_min_m) / k_sc_m), 0.0), 7.0).to(tl.int32)
+    kb0 = tl.sum((ku & 1) << offs_b[None, :], axis=1).to(tl.uint8)
+    kb1 = tl.sum(((ku >> 1) & 1) << offs_b[None, :], axis=1).to(tl.uint8)
+    kb2 = tl.sum(((ku >> 2) & 1) << offs_b[None, :], axis=1).to(tl.uint8)
 
-    ku0 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((k0 - km0) / ks0), 0.0), 7.0).to(tl.uint8)
-    ku1 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((k1 - km0) / ks0), 0.0), 7.0).to(tl.uint8)
-    ku2 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((k2 - km0) / ks0), 0.0), 7.0).to(tl.uint8)
-    ku3 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((k3 - km0) / ks0), 0.0), 7.0).to(tl.uint8)
-    ku4 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((k4 - km1) / ks1), 0.0), 7.0).to(tl.uint8)
-    ku5 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((k5 - km1) / ks1), 0.0), 7.0).to(tl.uint8)
-    ku6 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((k6 - km1) / ks1), 0.0), 7.0).to(tl.uint8)
-    ku7 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((k7 - km1) / ks1), 0.0), 7.0).to(tl.uint8)
-
-    kb0 = ((ku0 & 1) | ((ku1 & 1) << 1) | ((ku2 & 1) << 2) | ((ku3 & 1) << 3)
-           | ((ku4 & 1) << 4) | ((ku5 & 1) << 5) | ((ku6 & 1) << 6) | ((ku7 & 1) << 7))
-    kb1 = (((ku0 >> 1) & 1) | (((ku1 >> 1) & 1) << 1) | (((ku2 >> 1) & 1) << 2) | (((ku3 >> 1) & 1) << 3)
-           | (((ku4 >> 1) & 1) << 4) | (((ku5 >> 1) & 1) << 5) | (((ku6 >> 1) & 1) << 6) | (((ku7 >> 1) & 1) << 7))
-    kb2 = (((ku0 >> 2) & 1) | (((ku1 >> 2) & 1) << 1) | (((ku2 >> 2) & 1) << 2) | (((ku3 >> 2) & 1) << 3)
-           | (((ku4 >> 2) & 1) << 4) | (((ku5 >> 2) & 1) << 5) | (((ku6 >> 2) & 1) << 6) | (((ku7 >> 2) & 1) << 7))
-
-    ko = pos * kv_s_l + kv_h * kv_s_h + offs_j
-    tl.store(K_q + ko, kb0)
-    tl.store(K_q + ko + 16, kb1)
-    tl.store(K_q + ko + 32, kb2)
-    so = pos * s_s_l + kv_h * s_s_h
+    ko = kv_h * k_s_h + pos * k_s_l + offs_i
+    tl.store(K_q + ko + 0 * k_s_p, kb0)
+    tl.store(K_q + ko + 1 * k_s_p, kb1)
+    tl.store(K_q + ko + 2 * k_s_p, kb2)
+    so = kv_h * s_s_h + pos * s_s_l
     tl.store(K_s + so, ks0.to(tl.bfloat16))
     tl.store(K_s + so + s_s_g, ks1.to(tl.bfloat16))
     tl.store(K_m + so, km0.to(tl.bfloat16))
     tl.store(K_m + so + s_s_g, km1.to(tl.bfloat16))
 
     # --- V ---
-    v0 = tl.load(V_rot + base_in + 0 * 16 + offs_j).to(tl.float32)
-    v1 = tl.load(V_rot + base_in + 1 * 16 + offs_j).to(tl.float32)
-    v2 = tl.load(V_rot + base_in + 2 * 16 + offs_j).to(tl.float32)
-    v3 = tl.load(V_rot + base_in + 3 * 16 + offs_j).to(tl.float32)
-    v4 = tl.load(V_rot + base_in + 4 * 16 + offs_j).to(tl.float32)
-    v5 = tl.load(V_rot + base_in + 5 * 16 + offs_j).to(tl.float32)
-    v6 = tl.load(V_rot + base_in + 6 * 16 + offs_j).to(tl.float32)
-    v7 = tl.load(V_rot + base_in + 7 * 16 + offs_j).to(tl.float32)
-
-    vm0 = tl.minimum(tl.minimum(tl.min(v0, 0), tl.min(v1, 0)), tl.minimum(tl.min(v2, 0), tl.min(v3, 0)))
-    vM0 = tl.maximum(tl.maximum(tl.max(v0, 0), tl.max(v1, 0)), tl.maximum(tl.max(v2, 0), tl.max(v3, 0)))
+    v_all = tl.load(V_rot + base_in + elem_idx).to(tl.float32)
+    vm0 = tl.min(tl.where(g0_mask, v_all, 1e30))
+    vM0 = tl.max(tl.where(g0_mask, v_all, -1e30))
     vs0 = tl.maximum((vM0 - vm0) / 7.0, 1e-6)
-    vm1 = tl.minimum(tl.minimum(tl.min(v4, 0), tl.min(v5, 0)), tl.minimum(tl.min(v6, 0), tl.min(v7, 0)))
-    vM1 = tl.maximum(tl.maximum(tl.max(v4, 0), tl.max(v5, 0)), tl.maximum(tl.max(v6, 0), tl.max(v7, 0)))
+    vm1 = tl.min(tl.where(g1_mask, v_all, 1e30))
+    vM1 = tl.max(tl.where(g1_mask, v_all, -1e30))
     vs1 = tl.maximum((vM1 - vm1) / 7.0, 1e-6)
+    v_min_m = tl.where(g0_mask, vm0, vm1)
+    v_sc_m = tl.where(g0_mask, vs0, vs1)
+    vu = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((v_all - v_min_m) / v_sc_m), 0.0), 7.0).to(tl.int32)
+    vb0 = tl.sum((vu & 1) << offs_b[None, :], axis=1).to(tl.uint8)
+    vb1 = tl.sum(((vu >> 1) & 1) << offs_b[None, :], axis=1).to(tl.uint8)
+    vb2 = tl.sum(((vu >> 2) & 1) << offs_b[None, :], axis=1).to(tl.uint8)
 
-    vu0 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((v0 - vm0) / vs0), 0.0), 7.0).to(tl.uint8)
-    vu1 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((v1 - vm0) / vs0), 0.0), 7.0).to(tl.uint8)
-    vu2 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((v2 - vm0) / vs0), 0.0), 7.0).to(tl.uint8)
-    vu3 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((v3 - vm0) / vs0), 0.0), 7.0).to(tl.uint8)
-    vu4 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((v4 - vm1) / vs1), 0.0), 7.0).to(tl.uint8)
-    vu5 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((v5 - vm1) / vs1), 0.0), 7.0).to(tl.uint8)
-    vu6 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((v6 - vm1) / vs1), 0.0), 7.0).to(tl.uint8)
-    vu7 = tl.minimum(tl.maximum(tl.extra.cuda.libdevice.rint((v7 - vm1) / vs1), 0.0), 7.0).to(tl.uint8)
-
-    vb0 = ((vu0 & 1) | ((vu1 & 1) << 1) | ((vu2 & 1) << 2) | ((vu3 & 1) << 3)
-           | ((vu4 & 1) << 4) | ((vu5 & 1) << 5) | ((vu6 & 1) << 6) | ((vu7 & 1) << 7))
-    vb1 = (((vu0 >> 1) & 1) | (((vu1 >> 1) & 1) << 1) | (((vu2 >> 1) & 1) << 2) | (((vu3 >> 1) & 1) << 3)
-           | (((vu4 >> 1) & 1) << 4) | (((vu5 >> 1) & 1) << 5) | (((vu6 >> 1) & 1) << 6) | (((vu7 >> 1) & 1) << 7))
-    vb2 = (((vu0 >> 2) & 1) | (((vu1 >> 2) & 1) << 1) | (((vu2 >> 2) & 1) << 2) | (((vu3 >> 2) & 1) << 3)
-           | (((vu4 >> 2) & 1) << 4) | (((vu5 >> 2) & 1) << 5) | (((vu6 >> 2) & 1) << 6) | (((vu7 >> 2) & 1) << 7))
-
-    tl.store(V_q + ko, vb0)
-    tl.store(V_q + ko + 16, vb1)
-    tl.store(V_q + ko + 32, vb2)
+    tl.store(V_q + ko + 0 * k_s_p, vb0)
+    tl.store(V_q + ko + 1 * k_s_p, vb1)
+    tl.store(V_q + ko + 2 * k_s_p, vb2)
     tl.store(V_s + so, vs0.to(tl.bfloat16))
     tl.store(V_s + so + s_s_g, vs1.to(tl.bfloat16))
     tl.store(V_m + so, vm0.to(tl.bfloat16))
@@ -1331,23 +1303,19 @@ def _flash_kv_decode_splitk_tq3_dyn(
     PosPtr,
     num_splits,
     scale,
-    q_s_b,
-    q_s_l,
     q_s_h,
     q_s_d,
-    kv_s_b,
-    kv_s_l,
-    kv_s_h,
-    kv_s_d,
-    s_s_b,
-    s_s_l,
+    k_s_h,
+    k_s_p,
+    k_s_l,
     s_s_h,
+    s_s_l,
     s_s_g,
     GROUP: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    """Single-dot Tensor Core Split-K FlashDecoding for Hadamard-128 + group-64 3-bit KV."""
+    """Single-dot Tensor Core decode for natural head-major + plane-major tq3 KV."""
     kv_h = tl.program_id(0)
     split_id = tl.program_id(1)
     total_len = tl.load(PosPtr) + 1
@@ -1361,34 +1329,39 @@ def _flash_kv_decode_splitk_tq3_dyn(
     offs_d = tl.arange(0, HEAD_DIM)
     offs_n = tl.arange(0, BLOCK_N)
     offs_2 = tl.arange(0, 2)
-    bits = tl.arange(0, 8)[None, :, None]
+    bits = tl.arange(0, 8)[None, None, :]
 
     m = tl.full((GROUP,), -float("inf"), dtype=tl.float32)
     l = tl.zeros((GROUP,), dtype=tl.float32)
     acc = tl.zeros((GROUP, HEAD_DIM), dtype=tl.float32)
 
     if split_start < split_end:
-        q_ptrs = Q_rot + (kv_h * GROUP + offs_g[:, None]) * q_s_h + offs_d[None, :] * q_s_d
-        q = tl.load(q_ptrs).to(tl.bfloat16)
+        q = tl.load(Q_rot + (kv_h * GROUP + offs_g[:, None]) * q_s_h + offs_d[None, :] * q_s_d).to(tl.bfloat16)
+        kb_ptr = K + kv_h * k_s_h
+        vb_ptr = V + kv_h * k_s_h
+        ks_ptr = KS + kv_h * s_s_h
+        km_ptr = KM + kv_h * s_s_h
+        vs_ptr = VS + kv_h * s_s_h
+        vm_ptr = VM + kv_h * s_s_h
 
         for start_n in range(split_start, split_end, BLOCK_N):
             n_idx = start_n + offs_n
             n_mask = n_idx < split_end
-            k_base = K + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_j[None, :] * kv_s_d
-            s_ptrs = n_idx[:, None] * s_s_l + kv_h * s_s_h + offs_2[None, :] * s_s_g
+            off_kl = n_idx[:, None] * k_s_l + offs_j[None, :]
+            s_ptrs = n_idx[:, None] * s_s_l + offs_2[None, :] * s_s_g
 
-            kb0 = tl.load(k_base, mask=n_mask[:, None], other=0)
-            kb1 = tl.load(k_base + 16 * kv_s_d, mask=n_mask[:, None], other=0)
-            kb2 = tl.load(k_base + 32 * kv_s_d, mask=n_mask[:, None], other=0)
-            ks2 = tl.load(KS + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
-            km2 = tl.load(KM + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            kb0 = tl.load(kb_ptr + 0 * k_s_p + off_kl, mask=n_mask[:, None], other=0)
+            kb1 = tl.load(kb_ptr + 1 * k_s_p + off_kl, mask=n_mask[:, None], other=0)
+            kb2 = tl.load(kb_ptr + 2 * k_s_p + off_kl, mask=n_mask[:, None], other=0)
+            ks2 = tl.load(ks_ptr + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            km2 = tl.load(km_ptr + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
             ks_128 = tl.reshape(tl.broadcast_to(ks2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, HEAD_DIM))
             km_128 = tl.reshape(tl.broadcast_to(km2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, HEAD_DIM))
 
             ku = (
-                ((kb0[:, None, :] >> bits) & 1)
-                | (((kb1[:, None, :] >> bits) & 1) << 1)
-                | (((kb2[:, None, :] >> bits) & 1) << 2)
+                ((kb0[:, :, None] >> bits) & 1)
+                | (((kb1[:, :, None] >> bits) & 1) << 1)
+                | (((kb2[:, :, None] >> bits) & 1) << 2)
             )
             k_bf16 = (tl.reshape(ku, (BLOCK_N, HEAD_DIM)).to(tl.float32) * ks_128 + km_128).to(tl.bfloat16)
 
@@ -1400,19 +1373,18 @@ def _flash_kv_decode_splitk_tq3_dyn(
             alpha = tl.where(m > -float("inf"), tl.exp(m - m_new), 0.0)
             p = tl.where(n_mask[None, :], tl.exp(scores - m_new[:, None]), 0.0)
 
-            v_base = V + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_j[None, :] * kv_s_d
-            vb0 = tl.load(v_base, mask=n_mask[:, None], other=0)
-            vb1 = tl.load(v_base + 16 * kv_s_d, mask=n_mask[:, None], other=0)
-            vb2 = tl.load(v_base + 32 * kv_s_d, mask=n_mask[:, None], other=0)
-            vs2 = tl.load(VS + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
-            vm2 = tl.load(VM + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            vb0 = tl.load(vb_ptr + 0 * k_s_p + off_kl, mask=n_mask[:, None], other=0)
+            vb1 = tl.load(vb_ptr + 1 * k_s_p + off_kl, mask=n_mask[:, None], other=0)
+            vb2 = tl.load(vb_ptr + 2 * k_s_p + off_kl, mask=n_mask[:, None], other=0)
+            vs2 = tl.load(vs_ptr + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            vm2 = tl.load(vm_ptr + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
             vs_128 = tl.reshape(tl.broadcast_to(vs2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, HEAD_DIM))
             vm_128 = tl.reshape(tl.broadcast_to(vm2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, HEAD_DIM))
 
             vu = (
-                ((vb0[:, None, :] >> bits) & 1)
-                | (((vb1[:, None, :] >> bits) & 1) << 1)
-                | (((vb2[:, None, :] >> bits) & 1) << 2)
+                ((vb0[:, :, None] >> bits) & 1)
+                | (((vb1[:, :, None] >> bits) & 1) << 1)
+                | (((vb2[:, :, None] >> bits) & 1) << 2)
             )
             v_bf16 = (tl.reshape(vu, (BLOCK_N, HEAD_DIM)).to(tl.float32) * vs_128 + vm_128).to(tl.bfloat16)
 
@@ -1441,17 +1413,14 @@ def _flash_kv_prefill_tq3(
     total_len,
     q_start_pos,
     scale,
-    q_s_b,
     q_s_l,
     q_s_h,
     q_s_d,
-    kv_s_b,
-    kv_s_l,
-    kv_s_h,
-    kv_s_d,
-    s_s_b,
-    s_s_l,
+    k_s_h,
+    k_s_p,
+    k_s_l,
     s_s_h,
+    s_s_l,
     s_s_g,
     o_s_l,
     o_s_h,
@@ -1469,36 +1438,42 @@ def _flash_kv_prefill_tq3(
     offs_j = tl.arange(0, 16)
     offs_d = tl.arange(0, 128)
     offs_2 = tl.arange(0, 2)
-    bits = tl.arange(0, 8)[None, :, None]
+    bits = tl.arange(0, 8)[None, None, :]
     m_mask = offs_m < q_len
     q_pos = q_start_pos + offs_m
 
-    q_ptrs = Q_rot + offs_m[:, None] * q_s_l + q_h * q_s_h + offs_d[None, :] * q_s_d
-    q = tl.load(q_ptrs, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
+    q = tl.load(Q_rot + offs_m[:, None] * q_s_l + q_h * q_s_h + offs_d[None, :] * q_s_d, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
 
     max_k = tl.minimum(total_len, q_start_pos + tile_m * BLOCK_M + BLOCK_M)
     m = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
     l = tl.zeros((BLOCK_M,), dtype=tl.float32)
     acc = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
 
+    kb_ptr = K + kv_h * k_s_h
+    vb_ptr = V + kv_h * k_s_h
+    ks_ptr = KS + kv_h * s_s_h
+    km_ptr = KM + kv_h * s_s_h
+    vs_ptr = VS + kv_h * s_s_h
+    vm_ptr = VM + kv_h * s_s_h
+
     for start_n in range(0, max_k, BLOCK_N):
         n_idx = start_n + offs_n
         n_mask = n_idx < total_len
-        k_base = K + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_j[None, :] * kv_s_d
-        s_ptrs = n_idx[:, None] * s_s_l + kv_h * s_s_h + offs_2[None, :] * s_s_g
+        off_kl = n_idx[:, None] * k_s_l + offs_j[None, :]
+        s_ptrs = n_idx[:, None] * s_s_l + offs_2[None, :] * s_s_g
 
-        kb0 = tl.load(k_base, mask=n_mask[:, None], other=0)
-        kb1 = tl.load(k_base + 16 * kv_s_d, mask=n_mask[:, None], other=0)
-        kb2 = tl.load(k_base + 32 * kv_s_d, mask=n_mask[:, None], other=0)
-        ks2 = tl.load(KS + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
-        km2 = tl.load(KM + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        kb0 = tl.load(kb_ptr + 0 * k_s_p + off_kl, mask=n_mask[:, None], other=0)
+        kb1 = tl.load(kb_ptr + 1 * k_s_p + off_kl, mask=n_mask[:, None], other=0)
+        kb2 = tl.load(kb_ptr + 2 * k_s_p + off_kl, mask=n_mask[:, None], other=0)
+        ks2 = tl.load(ks_ptr + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        km2 = tl.load(km_ptr + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
         ks_128 = tl.reshape(tl.broadcast_to(ks2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, 128))
         km_128 = tl.reshape(tl.broadcast_to(km2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, 128))
 
         ku = (
-            ((kb0[:, None, :] >> bits) & 1)
-            | (((kb1[:, None, :] >> bits) & 1) << 1)
-            | (((kb2[:, None, :] >> bits) & 1) << 2)
+            ((kb0[:, :, None] >> bits) & 1)
+            | (((kb1[:, :, None] >> bits) & 1) << 1)
+            | (((kb2[:, :, None] >> bits) & 1) << 2)
         )
         k_bf16 = (tl.reshape(ku, (BLOCK_N, 128)).to(tl.float32) * ks_128 + km_128).to(tl.bfloat16)
 
@@ -1511,19 +1486,18 @@ def _flash_kv_prefill_tq3(
         alpha = tl.where(m > -float("inf"), tl.exp(m - m_new), 0.0)
         p = tl.where(causal_mask, tl.exp(scores - m_new[:, None]), 0.0)
 
-        v_base = V + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_j[None, :] * kv_s_d
-        vb0 = tl.load(v_base, mask=n_mask[:, None], other=0)
-        vb1 = tl.load(v_base + 16 * kv_s_d, mask=n_mask[:, None], other=0)
-        vb2 = tl.load(v_base + 32 * kv_s_d, mask=n_mask[:, None], other=0)
-        vs2 = tl.load(VS + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
-        vm2 = tl.load(VM + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        vb0 = tl.load(vb_ptr + 0 * k_s_p + off_kl, mask=n_mask[:, None], other=0)
+        vb1 = tl.load(vb_ptr + 1 * k_s_p + off_kl, mask=n_mask[:, None], other=0)
+        vb2 = tl.load(vb_ptr + 2 * k_s_p + off_kl, mask=n_mask[:, None], other=0)
+        vs2 = tl.load(vs_ptr + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        vm2 = tl.load(vm_ptr + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
         vs_128 = tl.reshape(tl.broadcast_to(vs2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, 128))
         vm_128 = tl.reshape(tl.broadcast_to(vm2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, 128))
 
         vu = (
-            ((vb0[:, None, :] >> bits) & 1)
-            | (((vb1[:, None, :] >> bits) & 1) << 1)
-            | (((vb2[:, None, :] >> bits) & 1) << 2)
+            ((vb0[:, :, None] >> bits) & 1)
+            | (((vb1[:, :, None] >> bits) & 1) << 1)
+            | (((vb2[:, :, None] >> bits) & 1) << 2)
         )
         v_bf16 = (tl.reshape(vu, (BLOCK_N, 128)).to(tl.float32) * vs_128 + vm_128).to(tl.bfloat16)
 
@@ -1549,7 +1523,7 @@ def flash_kv_write_decode_tq3_dyn(
 ) -> None:
     k_rot = had128(k_in).contiguous()
     v_rot = had128(v_in).contiguous()
-    _global_kv_write_tq3_dyn[(int(k_q.shape[2]),)](
+    _global_kv_write_tq3_dyn[(int(k_q.shape[1]),)](
         k_rot,
         v_rot,
         k_q,
@@ -1562,6 +1536,7 @@ def flash_kv_write_decode_tq3_dyn(
         k_rot.stride(2),
         k_q.stride(1),
         k_q.stride(2),
+        k_q.stride(3),
         k_s.stride(1),
         k_s.stride(2),
         k_s.stride(3),
@@ -1586,7 +1561,7 @@ def flash_kv_attend_decode_tq3_dyn(
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     num_q_heads = int(q.shape[2])
-    num_kv_heads = int(k_q.shape[2])
+    num_kv_heads = int(k_q.shape[1])
     head_dim = int(q.shape[3])
     group = num_q_heads // num_kv_heads
     if out_m is None:
@@ -1611,14 +1586,19 @@ def flash_kv_attend_decode_tq3_dyn(
         pos_buf,
         num_splits,
         scale,
-        *q_rot.stride(),
-        *k_q.stride(),
-        *k_s.stride(),
+        q_rot.stride(2),
+        q_rot.stride(3),
+        k_q.stride(1),
+        k_q.stride(2),
+        k_q.stride(3),
+        k_s.stride(1),
+        k_s.stride(2),
+        k_s.stride(3),
         GROUP=group,
         HEAD_DIM=head_dim,
         BLOCK_N=64,
         num_warps=4,
-        num_stages=2,
+        num_stages=1,
     )
 
     tmp = torch.empty_like(q_rot)
@@ -1650,7 +1630,7 @@ def flash_kv_attend_tq3(
 ) -> torch.Tensor:
     q_len = int(q.shape[1])
     num_q_heads = int(q.shape[2])
-    num_kv_heads = int(k_q.shape[2])
+    num_kv_heads = int(k_q.shape[1])
     head_dim = int(q.shape[3])
     group = num_q_heads // num_kv_heads
     if scale is None:
@@ -1666,7 +1646,7 @@ def flash_kv_attend_tq3(
         elif total_len <= 65536:
             num_splits = 32
         else:
-            num_splits = 64
+            num_splits = 128
         pos_buf = torch.tensor([total_len - 1], dtype=torch.int32, device=q.device)
         return flash_kv_attend_decode_tq3_dyn(
             q, k_q, k_s, k_m, v_q, v_s, v_m, pos_buf=pos_buf, scale=scale, num_splits=num_splits
@@ -1690,9 +1670,15 @@ def flash_kv_attend_tq3(
         total_len,
         q_start_pos,
         scale,
-        *q_rot.stride(),
-        *k_q.stride(),
-        *k_s.stride(),
+        q_rot.stride(1),
+        q_rot.stride(2),
+        q_rot.stride(3),
+        k_q.stride(1),
+        k_q.stride(2),
+        k_q.stride(3),
+        k_s.stride(1),
+        k_s.stride(2),
+        k_s.stride(3),
         out_rot.stride(1),
         out_rot.stride(2),
         out_rot.stride(3),
@@ -1700,6 +1686,6 @@ def flash_kv_attend_tq3(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         num_warps=4,
-        num_stages=2,
+        num_stages=1,
     )
     return had128(out_rot)
