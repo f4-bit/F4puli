@@ -566,3 +566,21 @@ Se fusionaron ambas ramas ganadoras en `main` (conservando `origin/exp/shadow-qu
 ### D. Conclusión técnica
 - `tq3` en DRAM fría ya cuesta **`~5.92–6.22 ms/tok`** en `131K`, frente a **`4.29 ms/tok`** de `fp8` saturando **`206.5 GB/s`** (~100% del BW sostenido actual). Solo quedan **`~2 ms/tok`** (`~+0.6 tok/s`) de margen optimizable dentro de la atención `tq3`.
 - La siguiente palanca real para superar **`~18 tok/s`** en `131K` denso son los **pesos ternarios (`5.69 GB` `base-3`)** o **decodificación especulativa multi-token (`B=K+1`)**.
+
+---
+
+## 22. Rama `exp/self-spec-layerskip` — Auditoría empírica de *Layer-Skip / Early-Exit* sin entrenamiento
+
+Se midió la concordancia *top-1* frente al modelo completo (`52` capas) sobre **`64` tokens** de prosa no repetitiva (`187` tok prompt) y código (`339` tok prompt), saltando únicamente capas **locales** intermedias (dejando intactas las `13` capas globales y las capas `0` y `51`). Fórmula de speedup neto teórico: $\text{Speedup} = \frac{1 + \mathbb{E}[\text{accepted}]}{K \cdot (\text{activas}/52) + 1.15}$.
+
+| Máscara | Capas activas | Costo draft | `top-1` prosa | Speedup prosa (`K=3` / `K=4`) | `top-1` código | Speedup código (`K=3` / `K=4`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`skip_12_local`** | **`40/52`** | `0.769×` | **`84.38%`** | `0.913×` / `0.867×` | **`95.31%`** | **`1.078×`** / `1.077×` |
+| `skip_20_local` | `32/52` | `0.615×` | `9.38%` | `0.368×` / `0.306×` | `28.12%` | `0.461×` / `0.385×` |
+| `skip_26_local` | `26/52` | `0.500×` | `0.00%` | `0.377×` / `0.317×` | `0.00%` | `0.377×` / `0.317×` |
+| `early_exit_42` | `42/52` | `0.808×` | `28.12%` | `0.387×` / `0.317×` | `6.25%` | `0.299×` / `0.243×` |
+| `early_exit_36` | `36/52` | `0.692×` | `0.00%` | `0.310×` / `0.255×` | `0.00%` | `0.310×` / `0.255×` |
+
+### Conclusión científica
+- **No se añade `LayerSkipDrafter` a `f4puli/`:** aunque `skip_12_local` retiene **`84.4%`** (prosa) y **`95.3%`** (código) de concordancia *top-1* sin reentrenamiento, evaluar `40/52` capas (`0.769×`) por cada token borrador hace que el speedup neto **no supere `1.10×`** (`0.913×` prosa, `1.078×` código). Al saltar `≥20` capas o hacer *early-exit*, la concordancia colapsa abruptamente (`0–28%`).
+- **Para prosa no repetitiva en 8 GB VRAM**, un borrador útil necesita costo mucho menor (p. ej. *n-gram* `0×` para repetición/código, o un *draft model* diminuto / *EAGLE* entrenado).
