@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Dict, List
+from typing import List
 
 
 # Verified fallback sizes (bytes) from LoyalAI/Loyal-Puli-1.5-30B README/pack.json

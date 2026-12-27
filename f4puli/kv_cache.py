@@ -428,7 +428,7 @@ class GlobalKVCache:
             )
             return
         if self.dtype_mode not in ("fp8", "int8"):
-            raise ValueError("update_decode_dyn requires fp8, int8, or int4 kv cache")
+            raise ValueError("update_decode_dyn requires fp8, int8, int4, or tq3 kv cache")
         from f4puli.flash_kv import flash_kv_write_decode_dyn
 
         flash_kv_write_decode_dyn(pos_buf, k, v, self.k, self.k_scale, self.v, self.v_scale)
@@ -484,7 +484,7 @@ class GlobalKVCache:
                 out=out,
             )
         if self.dtype_mode not in ("fp8", "int8"):
-            raise ValueError("attend_decode_dyn requires fp8, int8, or int4 kv cache")
+            raise ValueError("attend_decode_dyn requires fp8, int8, int4, or tq3 kv cache")
         from f4puli.flash_kv import flash_kv_attend_decode_dyn
 
         return flash_kv_attend_decode_dyn(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import sys
 import threading
 import time
 from typing import Any, Dict, Optional
@@ -65,7 +66,14 @@ def make_handler(session: Any, profile_name: str, gpu_lock: threading.Lock):
                 self._send_json(404, {"error": {"message": f"Unknown path: {self.path}"}})
                 return
 
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"error": {"message": "Invalid Content-Length header"}})
+                return
+            if length < 0:
+                self._send_json(400, {"error": {"message": "Content-Length must be non-negative"}})
+                return
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 req = json.loads(raw.decode("utf-8"))
@@ -77,7 +85,14 @@ def make_handler(session: Any, profile_name: str, gpu_lock: threading.Lock):
             if not messages:
                 self._send_json(400, {"error": {"message": "messages must be non-empty"}})
                 return
-            max_tokens = int(req.get("max_tokens", 256))
+            try:
+                max_tokens = int(req.get("max_tokens", 256))
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": {"message": "max_tokens must be a positive integer"}})
+                return
+            if max_tokens <= 0:
+                self._send_json(400, {"error": {"message": "max_tokens must be a positive integer"}})
+                return
             stream_mode = bool(req.get("stream", False))
             reasoning_effort = str(req.get("reasoning_effort", "low"))
             req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
@@ -170,6 +185,7 @@ def make_handler(session: Any, profile_name: str, gpu_lock: threading.Lock):
                         },
                     )
                 except Exception as exc:
+                    print(f"[f4puli.server] request error: {exc}", file=sys.stderr, flush=True)
                     if not stream_mode:
                         self._send_json(500, {"error": {"message": str(exc)}})
 

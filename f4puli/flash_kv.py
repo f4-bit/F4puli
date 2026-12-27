@@ -10,6 +10,41 @@ import triton
 import triton.language as tl
 
 
+def choose_num_splits(total_len: int, kv_dtype: str = "fp8", min_splits: int = 1) -> int:
+    """Select Split-K partition count for FlashDecoding based on context length and KV dtype."""
+    if total_len <= 128:
+        splits = 1
+    elif total_len <= 1024:
+        splits = 4
+    elif total_len <= 8192:
+        splits = 16
+    elif total_len <= 65536:
+        splits = 32
+    elif kv_dtype == "tq3":
+        splits = 128
+    else:
+        splits = 64
+    return max(splits, min_splits)
+
+
+def _reduce_splitk_batch(
+    out_m: torch.Tensor,
+    out_l: torch.Tensor,
+    out_acc: torch.Tensor,
+    dtype: torch.dtype,
+    b_sz: int,
+    num_q_heads: int,
+    head_dim: int,
+) -> torch.Tensor:
+    """Combine per-split online softmax accumulators into [1, B, num_q_heads, head_dim]."""
+    m_max = out_m.amax(dim=2, keepdim=True)
+    alpha = torch.exp(out_m - m_max)
+    alpha = torch.where(torch.isfinite(out_m), alpha, torch.zeros_like(alpha))
+    l_sum = (out_l * alpha).sum(dim=2).clamp_min(1e-20).unsqueeze(-1)
+    acc_sum = (out_acc * alpha.unsqueeze(-1)).sum(dim=2)
+    return (acc_sum / l_sum).to(dtype).reshape(1, b_sz, num_q_heads, head_dim).contiguous()
+
+
 @triton.jit
 def _flash_kv_decode_splitk(
     Q,
@@ -197,16 +232,7 @@ def flash_kv_attend(
 
     if q_len == 1:
         block_n = 64
-        if total_len <= 128:
-            num_splits = 1
-        elif total_len <= 1024:
-            num_splits = 4
-        elif total_len <= 8192:
-            num_splits = 16
-        elif total_len <= 65536:
-            num_splits = 32
-        else:
-            num_splits = 64
+        num_splits = choose_num_splits(total_len, "fp8")
         split_n = triton.cdiv(triton.cdiv(total_len, num_splits), block_n) * block_n
         num_splits = triton.cdiv(total_len, split_n)
 
@@ -904,16 +930,7 @@ def flash_kv_attend_int4(
         scale = 1.0 / math.sqrt(head_dim)
 
     if q_len == 1:
-        if total_len <= 128:
-            num_splits = 1
-        elif total_len <= 1024:
-            num_splits = 4
-        elif total_len <= 8192:
-            num_splits = 16
-        elif total_len <= 65536:
-            num_splits = 32
-        else:
-            num_splits = 64
+        num_splits = choose_num_splits(total_len, "int4")
         pos_buf = torch.tensor([total_len - 1], dtype=torch.int32, device=q.device)
         return flash_kv_attend_decode_int4_dyn(
             q, k_q, k_s, k_m, v_q, v_s, v_m, pos_buf=pos_buf, scale=scale, num_splits=num_splits
@@ -1166,12 +1183,7 @@ def flash_kv_attend_batch_dyn(
         num_stages=2,
     )
 
-    m_max = out_m.amax(dim=2, keepdim=True)
-    alpha = torch.exp(out_m - m_max)
-    alpha = torch.where(torch.isfinite(out_m), alpha, torch.zeros_like(alpha))
-    l_sum = (out_l * alpha).sum(dim=2).clamp_min(1e-20).unsqueeze(-1)
-    acc_sum = (out_acc * alpha.unsqueeze(-1)).sum(dim=2)
-    res = (acc_sum / l_sum).to(q.dtype).reshape(1, b_sz, num_q_heads, head_dim).contiguous()
+    res = _reduce_splitk_batch(out_m, out_l, out_acc, q.dtype, b_sz, num_q_heads, head_dim)
     if out is not None:
         out.copy_(res)
         return out
@@ -1637,16 +1649,7 @@ def flash_kv_attend_tq3(
         scale = 1.0 / math.sqrt(head_dim)
 
     if q_len == 1:
-        if total_len <= 128:
-            num_splits = 1
-        elif total_len <= 1024:
-            num_splits = 4
-        elif total_len <= 8192:
-            num_splits = 16
-        elif total_len <= 65536:
-            num_splits = 32
-        else:
-            num_splits = 128
+        num_splits = choose_num_splits(total_len, "tq3")
         pos_buf = torch.tensor([total_len - 1], dtype=torch.int32, device=q.device)
         return flash_kv_attend_decode_tq3_dyn(
             q, k_q, k_s, k_m, v_q, v_s, v_m, pos_buf=pos_buf, scale=scale, num_splits=num_splits
@@ -1981,10 +1984,5 @@ def flash_kv_attend_batch_tq3_dyn(
         num_stages=1,
     )
 
-    m_max = out_m.amax(dim=2, keepdim=True)
-    alpha = torch.exp(out_m - m_max)
-    alpha = torch.where(torch.isfinite(out_m), alpha, torch.zeros_like(alpha))
-    l_sum = (out_l * alpha).sum(dim=2).clamp_min(1e-20).unsqueeze(-1)
-    acc_sum = (out_acc * alpha.unsqueeze(-1)).sum(dim=2)
-    res_rot = (acc_sum / l_sum).to(q.dtype).reshape(1, b_sz, num_q_heads, head_dim).contiguous()
+    res_rot = _reduce_splitk_batch(out_m, out_l, out_acc, q.dtype, b_sz, num_q_heads, head_dim)
     return had128(res_rot, out=out)

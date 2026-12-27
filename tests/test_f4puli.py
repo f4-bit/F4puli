@@ -1267,3 +1267,46 @@ def test_global_kv_batch_dyn_cuda_graph_tq3():
             ).transpose(1, 2)
             rel = float((out_buf[:, t : t + 1].float() - ref_t).norm() / ref_t.norm().clamp_min(1e-6))
             assert rel < 8e-3, (pos, t, rel)
+
+
+def test_choose_num_splits_boundaries():
+    from f4puli.flash_kv import choose_num_splits
+
+    assert choose_num_splits(1, "fp8") == 1
+    assert choose_num_splits(128, "fp8") == 1
+    assert choose_num_splits(1024, "fp8") == 4
+    assert choose_num_splits(8192, "fp8") == 16
+    assert choose_num_splits(65536, "fp8") == 32
+    assert choose_num_splits(131072, "fp8") == 64
+    assert choose_num_splits(131072, "tq3") == 128
+    assert choose_num_splits(128, "tq3", min_splits=16) == 16
+
+
+def test_openai_server_rejects_non_positive_max_tokens():
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from f4puli.server import create_server
+
+    class _DummySession:
+        cached_ids = []
+
+    srv = create_server(_DummySession(), "test", host="127.0.0.1", port=0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        for bad_val in (0, -5):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/chat/completions",
+                data=json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": bad_val}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(req, timeout=5)
+            assert exc.value.code == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()

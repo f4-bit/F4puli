@@ -11,6 +11,7 @@ from typing import List, Optional
 
 import torch
 
+from f4puli.flash_kv import choose_num_splits
 from f4puli.kv_cache import GlobalKVCache
 from f4puli.local_kv import LocalRingKVCache
 from f4puli.offload import ChunkedHead
@@ -38,14 +39,7 @@ class DecodeGraphRunner:
         self.full_graph = (self.resident_end == num_layers) and not isinstance(self.head, ChunkedHead)
 
         # Choose static split count matching max context
-        if stream.end <= 8192:
-            self.num_splits = 16
-        elif stream.end <= 65536:
-            self.num_splits = 32
-        elif stream.kv_dtype == "tq3":
-            self.num_splits = 128
-        else:
-            self.num_splits = 64
+        self.num_splits = choose_num_splits(stream.end, stream.kv_dtype, min_splits=16)
 
         # Reuse existing global KV caches (ensure all 13 are allocated before capture)
         for i in range(num_layers):
@@ -461,14 +455,7 @@ class SpeculativeGraphRunner:
         if stream.kv_dtype not in ("fp8", "int8", "tq3"):
             raise ValueError("SpeculativeGraphRunner requires fp8, int8, or tq3 dense global KV cache")
 
-        if stream.end <= 8192:
-            self.num_splits = 16
-        elif stream.end <= 65536:
-            self.num_splits = 32
-        elif stream.kv_dtype == "tq3":
-            self.num_splits = 128
-        else:
-            self.num_splits = 64
+        self.num_splits = choose_num_splits(stream.end, stream.kv_dtype, min_splits=16)
 
         for i in range(num_layers):
             if self.c.layer_types[i] == "full_attention" and stream.global_cache[i] is None:

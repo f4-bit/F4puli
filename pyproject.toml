@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "f4puli"
+version = "0.2.0"
+description = "Optimized CUDA runner for Loyal-Puli-1.5-30B with up to 256K dense / 1M sparse context on 8 GB VRAM GPUs."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch",
+    "triton",
+    "safetensors",
+    "transformers",
+    "numpy",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = ["models", "research", "defects"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E501", "E402"]

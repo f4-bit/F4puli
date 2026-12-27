@@ -4,8 +4,18 @@ Based on Loyal Puli 1.5 by Loyal (https://loyal.ai/).
 """
 
 __all__ = [
+    "cuda_graph",
+    "cuda_kernels",
+    "fast_ops",
+    "flash_kv",
+    "kv_cache",
+    "local_kv",
     "memory_plan",
     "offload",
-    "kv_cache",
+    "prefix_cache",
     "runner",
+    "server",
+    "shadow_gather",
+    "shadow_kv",
+    "speculative",
 ]
