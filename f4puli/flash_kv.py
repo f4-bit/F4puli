@@ -1347,7 +1347,7 @@ def _flash_kv_decode_splitk_tq3_dyn(
     HEAD_DIM: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    """Split-K FlashDecoding for Hadamard-128 + group-64 3-bit KV with factored scale/min math."""
+    """Single-dot Tensor Core Split-K FlashDecoding for Hadamard-128 + group-64 3-bit KV."""
     kv_h = tl.program_id(0)
     split_id = tl.program_id(1)
     total_len = tl.load(PosPtr) + 1
@@ -1358,138 +1358,73 @@ def _flash_kv_decode_splitk_tq3_dyn(
 
     offs_g = tl.arange(0, GROUP)
     offs_j = tl.arange(0, 16)
+    offs_d = tl.arange(0, HEAD_DIM)
     offs_n = tl.arange(0, BLOCK_N)
+    offs_2 = tl.arange(0, 2)
+    bits = tl.arange(0, 8)[None, :, None]
 
     m = tl.full((GROUP,), -float("inf"), dtype=tl.float32)
     l = tl.zeros((GROUP,), dtype=tl.float32)
-    acc0 = tl.zeros((GROUP, 16), dtype=tl.float32)
-    acc1 = tl.zeros((GROUP, 16), dtype=tl.float32)
-    acc2 = tl.zeros((GROUP, 16), dtype=tl.float32)
-    acc3 = tl.zeros((GROUP, 16), dtype=tl.float32)
-    acc4 = tl.zeros((GROUP, 16), dtype=tl.float32)
-    acc5 = tl.zeros((GROUP, 16), dtype=tl.float32)
-    acc6 = tl.zeros((GROUP, 16), dtype=tl.float32)
-    acc7 = tl.zeros((GROUP, 16), dtype=tl.float32)
-    off0 = tl.zeros((GROUP,), dtype=tl.float32)
-    off1 = tl.zeros((GROUP,), dtype=tl.float32)
+    acc = tl.zeros((GROUP, HEAD_DIM), dtype=tl.float32)
 
     if split_start < split_end:
-        qb = Q_rot + (kv_h * GROUP + offs_g[:, None]) * q_s_h
-        q0 = tl.load(qb + (0 * 16 + offs_j[None, :]) * q_s_d).to(tl.bfloat16)
-        q1 = tl.load(qb + (1 * 16 + offs_j[None, :]) * q_s_d).to(tl.bfloat16)
-        q2 = tl.load(qb + (2 * 16 + offs_j[None, :]) * q_s_d).to(tl.bfloat16)
-        q3 = tl.load(qb + (3 * 16 + offs_j[None, :]) * q_s_d).to(tl.bfloat16)
-        q4 = tl.load(qb + (4 * 16 + offs_j[None, :]) * q_s_d).to(tl.bfloat16)
-        q5 = tl.load(qb + (5 * 16 + offs_j[None, :]) * q_s_d).to(tl.bfloat16)
-        q6 = tl.load(qb + (6 * 16 + offs_j[None, :]) * q_s_d).to(tl.bfloat16)
-        q7 = tl.load(qb + (7 * 16 + offs_j[None, :]) * q_s_d).to(tl.bfloat16)
-        q_sum0 = (
-            tl.sum(q0.to(tl.float32), axis=1)
-            + tl.sum(q1.to(tl.float32), axis=1)
-            + tl.sum(q2.to(tl.float32), axis=1)
-            + tl.sum(q3.to(tl.float32), axis=1)
-        )
-        q_sum1 = (
-            tl.sum(q4.to(tl.float32), axis=1)
-            + tl.sum(q5.to(tl.float32), axis=1)
-            + tl.sum(q6.to(tl.float32), axis=1)
-            + tl.sum(q7.to(tl.float32), axis=1)
-        )
+        q_ptrs = Q_rot + (kv_h * GROUP + offs_g[:, None]) * q_s_h + offs_d[None, :] * q_s_d
+        q = tl.load(q_ptrs).to(tl.bfloat16)
 
         for start_n in range(split_start, split_end, BLOCK_N):
             n_idx = start_n + offs_n
             n_mask = n_idx < split_end
             k_base = K + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_j[None, :] * kv_s_d
-            s_base = n_idx * s_s_l + kv_h * s_s_h
+            s_ptrs = n_idx[:, None] * s_s_l + kv_h * s_s_h + offs_2[None, :] * s_s_g
 
             kb0 = tl.load(k_base, mask=n_mask[:, None], other=0)
             kb1 = tl.load(k_base + 16 * kv_s_d, mask=n_mask[:, None], other=0)
             kb2 = tl.load(k_base + 32 * kv_s_d, mask=n_mask[:, None], other=0)
-            ks0 = tl.load(KS + s_base, mask=n_mask, other=0.0).to(tl.float32)
-            ks1 = tl.load(KS + s_base + s_s_g, mask=n_mask, other=0.0).to(tl.float32)
-            km0 = tl.load(KM + s_base, mask=n_mask, other=0.0).to(tl.float32)
-            km1 = tl.load(KM + s_base + s_s_g, mask=n_mask, other=0.0).to(tl.float32)
+            ks2 = tl.load(KS + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            km2 = tl.load(KM + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            ks_128 = tl.reshape(tl.broadcast_to(ks2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, HEAD_DIM))
+            km_128 = tl.reshape(tl.broadcast_to(km2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, HEAD_DIM))
 
-            ku0 = (((kb0 >> 0) & 1) | (((kb1 >> 0) & 1) << 1) | (((kb2 >> 0) & 1) << 2)).to(tl.bfloat16)
-            ku1 = (((kb0 >> 1) & 1) | (((kb1 >> 1) & 1) << 1) | (((kb2 >> 1) & 1) << 2)).to(tl.bfloat16)
-            ku2 = (((kb0 >> 2) & 1) | (((kb1 >> 2) & 1) << 1) | (((kb2 >> 2) & 1) << 2)).to(tl.bfloat16)
-            ku3 = (((kb0 >> 3) & 1) | (((kb1 >> 3) & 1) << 1) | (((kb2 >> 3) & 1) << 2)).to(tl.bfloat16)
-            ku4 = (((kb0 >> 4) & 1) | (((kb1 >> 4) & 1) << 1) | (((kb2 >> 4) & 1) << 2)).to(tl.bfloat16)
-            ku5 = (((kb0 >> 5) & 1) | (((kb1 >> 5) & 1) << 1) | (((kb2 >> 5) & 1) << 2)).to(tl.bfloat16)
-            ku6 = (((kb0 >> 6) & 1) | (((kb1 >> 6) & 1) << 1) | (((kb2 >> 6) & 1) << 2)).to(tl.bfloat16)
-            ku7 = (((kb0 >> 7) & 1) | (((kb1 >> 7) & 1) << 1) | (((kb2 >> 7) & 1) << 2)).to(tl.bfloat16)
+            ku = (
+                ((kb0[:, None, :] >> bits) & 1)
+                | (((kb1[:, None, :] >> bits) & 1) << 1)
+                | (((kb2[:, None, :] >> bits) & 1) << 2)
+            )
+            k_bf16 = (tl.reshape(ku, (BLOCK_N, HEAD_DIM)).to(tl.float32) * ks_128 + km_128).to(tl.bfloat16)
 
-            raw0 = (
-                tl.dot(q0, tl.trans(ku0)).to(tl.float32)
-                + tl.dot(q1, tl.trans(ku1)).to(tl.float32)
-                + tl.dot(q2, tl.trans(ku2)).to(tl.float32)
-                + tl.dot(q3, tl.trans(ku3)).to(tl.float32)
-            )
-            raw1 = (
-                tl.dot(q4, tl.trans(ku4)).to(tl.float32)
-                + tl.dot(q5, tl.trans(ku5)).to(tl.float32)
-                + tl.dot(q6, tl.trans(ku6)).to(tl.float32)
-                + tl.dot(q7, tl.trans(ku7)).to(tl.float32)
-            )
-            scores = (
-                raw0 * ks0[None, :]
-                + q_sum0[:, None] * km0[None, :]
-                + raw1 * ks1[None, :]
-                + q_sum1[:, None] * km1[None, :]
-            ) * scale
+            scores = tl.dot(q, tl.trans(k_bf16)).to(tl.float32) * scale
             scores = tl.where(n_mask[None, :], scores, -float("inf"))
 
             m_chunk = tl.max(scores, axis=1)
             m_new = tl.maximum(m, m_chunk)
             alpha = tl.where(m > -float("inf"), tl.exp(m - m_new), 0.0)
-            p_f = tl.where(n_mask[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+            p = tl.where(n_mask[None, :], tl.exp(scores - m_new[:, None]), 0.0)
 
             v_base = V + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_j[None, :] * kv_s_d
             vb0 = tl.load(v_base, mask=n_mask[:, None], other=0)
             vb1 = tl.load(v_base + 16 * kv_s_d, mask=n_mask[:, None], other=0)
             vb2 = tl.load(v_base + 32 * kv_s_d, mask=n_mask[:, None], other=0)
-            vs0 = tl.load(VS + s_base, mask=n_mask, other=0.0).to(tl.float32)
-            vs1 = tl.load(VS + s_base + s_s_g, mask=n_mask, other=0.0).to(tl.float32)
-            vm0 = tl.load(VM + s_base, mask=n_mask, other=0.0).to(tl.float32)
-            vm1 = tl.load(VM + s_base + s_s_g, mask=n_mask, other=0.0).to(tl.float32)
+            vs2 = tl.load(VS + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            vm2 = tl.load(VM + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+            vs_128 = tl.reshape(tl.broadcast_to(vs2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, HEAD_DIM))
+            vm_128 = tl.reshape(tl.broadcast_to(vm2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, HEAD_DIM))
 
-            p_s0 = (p_f * vs0[None, :]).to(tl.bfloat16)
-            p_s1 = (p_f * vs1[None, :]).to(tl.bfloat16)
+            vu = (
+                ((vb0[:, None, :] >> bits) & 1)
+                | (((vb1[:, None, :] >> bits) & 1) << 1)
+                | (((vb2[:, None, :] >> bits) & 1) << 2)
+            )
+            v_bf16 = (tl.reshape(vu, (BLOCK_N, HEAD_DIM)).to(tl.float32) * vs_128 + vm_128).to(tl.bfloat16)
 
-            vu0 = (((vb0 >> 0) & 1) | (((vb1 >> 0) & 1) << 1) | (((vb2 >> 0) & 1) << 2)).to(tl.bfloat16)
-            vu1 = (((vb0 >> 1) & 1) | (((vb1 >> 1) & 1) << 1) | (((vb2 >> 1) & 1) << 2)).to(tl.bfloat16)
-            vu2 = (((vb0 >> 2) & 1) | (((vb1 >> 2) & 1) << 1) | (((vb2 >> 2) & 1) << 2)).to(tl.bfloat16)
-            vu3 = (((vb0 >> 3) & 1) | (((vb1 >> 3) & 1) << 1) | (((vb2 >> 3) & 1) << 2)).to(tl.bfloat16)
-            vu4 = (((vb0 >> 4) & 1) | (((vb1 >> 4) & 1) << 1) | (((vb2 >> 4) & 1) << 2)).to(tl.bfloat16)
-            vu5 = (((vb0 >> 5) & 1) | (((vb1 >> 5) & 1) << 1) | (((vb2 >> 5) & 1) << 2)).to(tl.bfloat16)
-            vu6 = (((vb0 >> 6) & 1) | (((vb1 >> 6) & 1) << 1) | (((vb2 >> 6) & 1) << 2)).to(tl.bfloat16)
-            vu7 = (((vb0 >> 7) & 1) | (((vb1 >> 7) & 1) << 1) | (((vb2 >> 7) & 1) << 2)).to(tl.bfloat16)
-
-            l = l * alpha + tl.sum(p_f, axis=1)
-            off0 = off0 * alpha + tl.sum(p_f * vm0[None, :], axis=1)
-            off1 = off1 * alpha + tl.sum(p_f * vm1[None, :], axis=1)
-            acc0 = acc0 * alpha[:, None] + tl.dot(p_s0, vu0).to(tl.float32)
-            acc1 = acc1 * alpha[:, None] + tl.dot(p_s0, vu1).to(tl.float32)
-            acc2 = acc2 * alpha[:, None] + tl.dot(p_s0, vu2).to(tl.float32)
-            acc3 = acc3 * alpha[:, None] + tl.dot(p_s0, vu3).to(tl.float32)
-            acc4 = acc4 * alpha[:, None] + tl.dot(p_s1, vu4).to(tl.float32)
-            acc5 = acc5 * alpha[:, None] + tl.dot(p_s1, vu5).to(tl.float32)
-            acc6 = acc6 * alpha[:, None] + tl.dot(p_s1, vu6).to(tl.float32)
-            acc7 = acc7 * alpha[:, None] + tl.dot(p_s1, vu7).to(tl.float32)
+            l = l * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_bf16).to(tl.float32)
             m = m_new
 
     base_ml = (kv_h * num_splits + split_id) * GROUP + offs_g
     tl.store(OutM + base_ml, m)
     tl.store(OutL + base_ml, l)
-    base_acc = ((kv_h * num_splits + split_id) * GROUP + offs_g[:, None]) * HEAD_DIM
-    tl.store(OutAcc + base_acc + 0 * 16 + offs_j[None, :], acc0 + off0[:, None])
-    tl.store(OutAcc + base_acc + 1 * 16 + offs_j[None, :], acc1 + off0[:, None])
-    tl.store(OutAcc + base_acc + 2 * 16 + offs_j[None, :], acc2 + off0[:, None])
-    tl.store(OutAcc + base_acc + 3 * 16 + offs_j[None, :], acc3 + off0[:, None])
-    tl.store(OutAcc + base_acc + 4 * 16 + offs_j[None, :], acc4 + off1[:, None])
-    tl.store(OutAcc + base_acc + 5 * 16 + offs_j[None, :], acc5 + off1[:, None])
-    tl.store(OutAcc + base_acc + 6 * 16 + offs_j[None, :], acc6 + off1[:, None])
-    tl.store(OutAcc + base_acc + 7 * 16 + offs_j[None, :], acc7 + off1[:, None])
+    base_acc = ((kv_h * num_splits + split_id) * GROUP + offs_g[:, None]) * HEAD_DIM + offs_d[None, :]
+    tl.store(OutAcc + base_acc, acc)
 
 
 @triton.jit
@@ -1532,138 +1467,73 @@ def _flash_kv_prefill_tq3(
     offs_m = tile_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = tl.arange(0, BLOCK_N)
     offs_j = tl.arange(0, 16)
+    offs_d = tl.arange(0, 128)
+    offs_2 = tl.arange(0, 2)
+    bits = tl.arange(0, 8)[None, :, None]
     m_mask = offs_m < q_len
     q_pos = q_start_pos + offs_m
 
-    qb = Q_rot + offs_m[:, None] * q_s_l + q_h * q_s_h
-    q0 = tl.load(qb + (0 * 16 + offs_j[None, :]) * q_s_d, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
-    q1 = tl.load(qb + (1 * 16 + offs_j[None, :]) * q_s_d, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
-    q2 = tl.load(qb + (2 * 16 + offs_j[None, :]) * q_s_d, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
-    q3 = tl.load(qb + (3 * 16 + offs_j[None, :]) * q_s_d, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
-    q4 = tl.load(qb + (4 * 16 + offs_j[None, :]) * q_s_d, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
-    q5 = tl.load(qb + (5 * 16 + offs_j[None, :]) * q_s_d, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
-    q6 = tl.load(qb + (6 * 16 + offs_j[None, :]) * q_s_d, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
-    q7 = tl.load(qb + (7 * 16 + offs_j[None, :]) * q_s_d, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
-    q_sum0 = (
-        tl.sum(q0.to(tl.float32), axis=1)
-        + tl.sum(q1.to(tl.float32), axis=1)
-        + tl.sum(q2.to(tl.float32), axis=1)
-        + tl.sum(q3.to(tl.float32), axis=1)
-    )
-    q_sum1 = (
-        tl.sum(q4.to(tl.float32), axis=1)
-        + tl.sum(q5.to(tl.float32), axis=1)
-        + tl.sum(q6.to(tl.float32), axis=1)
-        + tl.sum(q7.to(tl.float32), axis=1)
-    )
+    q_ptrs = Q_rot + offs_m[:, None] * q_s_l + q_h * q_s_h + offs_d[None, :] * q_s_d
+    q = tl.load(q_ptrs, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
 
     max_k = tl.minimum(total_len, q_start_pos + tile_m * BLOCK_M + BLOCK_M)
     m = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
     l = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    acc0 = tl.zeros((BLOCK_M, 16), dtype=tl.float32)
-    acc1 = tl.zeros((BLOCK_M, 16), dtype=tl.float32)
-    acc2 = tl.zeros((BLOCK_M, 16), dtype=tl.float32)
-    acc3 = tl.zeros((BLOCK_M, 16), dtype=tl.float32)
-    acc4 = tl.zeros((BLOCK_M, 16), dtype=tl.float32)
-    acc5 = tl.zeros((BLOCK_M, 16), dtype=tl.float32)
-    acc6 = tl.zeros((BLOCK_M, 16), dtype=tl.float32)
-    acc7 = tl.zeros((BLOCK_M, 16), dtype=tl.float32)
-    off0 = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    off1 = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, 128), dtype=tl.float32)
 
     for start_n in range(0, max_k, BLOCK_N):
         n_idx = start_n + offs_n
         n_mask = n_idx < total_len
         k_base = K + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_j[None, :] * kv_s_d
-        s_base = n_idx * s_s_l + kv_h * s_s_h
+        s_ptrs = n_idx[:, None] * s_s_l + kv_h * s_s_h + offs_2[None, :] * s_s_g
 
         kb0 = tl.load(k_base, mask=n_mask[:, None], other=0)
         kb1 = tl.load(k_base + 16 * kv_s_d, mask=n_mask[:, None], other=0)
         kb2 = tl.load(k_base + 32 * kv_s_d, mask=n_mask[:, None], other=0)
-        ks0 = tl.load(KS + s_base, mask=n_mask, other=0.0).to(tl.float32)
-        ks1 = tl.load(KS + s_base + s_s_g, mask=n_mask, other=0.0).to(tl.float32)
-        km0 = tl.load(KM + s_base, mask=n_mask, other=0.0).to(tl.float32)
-        km1 = tl.load(KM + s_base + s_s_g, mask=n_mask, other=0.0).to(tl.float32)
+        ks2 = tl.load(KS + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        km2 = tl.load(KM + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        ks_128 = tl.reshape(tl.broadcast_to(ks2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, 128))
+        km_128 = tl.reshape(tl.broadcast_to(km2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, 128))
 
-        ku0 = (((kb0 >> 0) & 1) | (((kb1 >> 0) & 1) << 1) | (((kb2 >> 0) & 1) << 2)).to(tl.bfloat16)
-        ku1 = (((kb0 >> 1) & 1) | (((kb1 >> 1) & 1) << 1) | (((kb2 >> 1) & 1) << 2)).to(tl.bfloat16)
-        ku2 = (((kb0 >> 2) & 1) | (((kb1 >> 2) & 1) << 1) | (((kb2 >> 2) & 1) << 2)).to(tl.bfloat16)
-        ku3 = (((kb0 >> 3) & 1) | (((kb1 >> 3) & 1) << 1) | (((kb2 >> 3) & 1) << 2)).to(tl.bfloat16)
-        ku4 = (((kb0 >> 4) & 1) | (((kb1 >> 4) & 1) << 1) | (((kb2 >> 4) & 1) << 2)).to(tl.bfloat16)
-        ku5 = (((kb0 >> 5) & 1) | (((kb1 >> 5) & 1) << 1) | (((kb2 >> 5) & 1) << 2)).to(tl.bfloat16)
-        ku6 = (((kb0 >> 6) & 1) | (((kb1 >> 6) & 1) << 1) | (((kb2 >> 6) & 1) << 2)).to(tl.bfloat16)
-        ku7 = (((kb0 >> 7) & 1) | (((kb1 >> 7) & 1) << 1) | (((kb2 >> 7) & 1) << 2)).to(tl.bfloat16)
+        ku = (
+            ((kb0[:, None, :] >> bits) & 1)
+            | (((kb1[:, None, :] >> bits) & 1) << 1)
+            | (((kb2[:, None, :] >> bits) & 1) << 2)
+        )
+        k_bf16 = (tl.reshape(ku, (BLOCK_N, 128)).to(tl.float32) * ks_128 + km_128).to(tl.bfloat16)
 
-        raw0 = (
-            tl.dot(q0, tl.trans(ku0)).to(tl.float32)
-            + tl.dot(q1, tl.trans(ku1)).to(tl.float32)
-            + tl.dot(q2, tl.trans(ku2)).to(tl.float32)
-            + tl.dot(q3, tl.trans(ku3)).to(tl.float32)
-        )
-        raw1 = (
-            tl.dot(q4, tl.trans(ku4)).to(tl.float32)
-            + tl.dot(q5, tl.trans(ku5)).to(tl.float32)
-            + tl.dot(q6, tl.trans(ku6)).to(tl.float32)
-            + tl.dot(q7, tl.trans(ku7)).to(tl.float32)
-        )
-        scores = (
-            raw0 * ks0[None, :]
-            + q_sum0[:, None] * km0[None, :]
-            + raw1 * ks1[None, :]
-            + q_sum1[:, None] * km1[None, :]
-        ) * scale
+        scores = tl.dot(q, tl.trans(k_bf16)).to(tl.float32) * scale
         causal_mask = (n_idx[None, :] <= q_pos[:, None]) & n_mask[None, :]
         scores = tl.where(causal_mask, scores, -float("inf"))
 
         m_chunk = tl.max(scores, axis=1)
         m_new = tl.maximum(m, m_chunk)
         alpha = tl.where(m > -float("inf"), tl.exp(m - m_new), 0.0)
-        p_f = tl.where(causal_mask, tl.exp(scores - m_new[:, None]), 0.0)
+        p = tl.where(causal_mask, tl.exp(scores - m_new[:, None]), 0.0)
 
         v_base = V + n_idx[:, None] * kv_s_l + kv_h * kv_s_h + offs_j[None, :] * kv_s_d
         vb0 = tl.load(v_base, mask=n_mask[:, None], other=0)
         vb1 = tl.load(v_base + 16 * kv_s_d, mask=n_mask[:, None], other=0)
         vb2 = tl.load(v_base + 32 * kv_s_d, mask=n_mask[:, None], other=0)
-        vs0 = tl.load(VS + s_base, mask=n_mask, other=0.0).to(tl.float32)
-        vs1 = tl.load(VS + s_base + s_s_g, mask=n_mask, other=0.0).to(tl.float32)
-        vm0 = tl.load(VM + s_base, mask=n_mask, other=0.0).to(tl.float32)
-        vm1 = tl.load(VM + s_base + s_s_g, mask=n_mask, other=0.0).to(tl.float32)
+        vs2 = tl.load(VS + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        vm2 = tl.load(VM + s_ptrs, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        vs_128 = tl.reshape(tl.broadcast_to(vs2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, 128))
+        vm_128 = tl.reshape(tl.broadcast_to(vm2[:, :, None], (BLOCK_N, 2, 64)), (BLOCK_N, 128))
 
-        p_s0 = (p_f * vs0[None, :]).to(tl.bfloat16)
-        p_s1 = (p_f * vs1[None, :]).to(tl.bfloat16)
+        vu = (
+            ((vb0[:, None, :] >> bits) & 1)
+            | (((vb1[:, None, :] >> bits) & 1) << 1)
+            | (((vb2[:, None, :] >> bits) & 1) << 2)
+        )
+        v_bf16 = (tl.reshape(vu, (BLOCK_N, 128)).to(tl.float32) * vs_128 + vm_128).to(tl.bfloat16)
 
-        vu0 = (((vb0 >> 0) & 1) | (((vb1 >> 0) & 1) << 1) | (((vb2 >> 0) & 1) << 2)).to(tl.bfloat16)
-        vu1 = (((vb0 >> 1) & 1) | (((vb1 >> 1) & 1) << 1) | (((vb2 >> 1) & 1) << 2)).to(tl.bfloat16)
-        vu2 = (((vb0 >> 2) & 1) | (((vb1 >> 2) & 1) << 1) | (((vb2 >> 2) & 1) << 2)).to(tl.bfloat16)
-        vu3 = (((vb0 >> 3) & 1) | (((vb1 >> 3) & 1) << 1) | (((vb2 >> 3) & 1) << 2)).to(tl.bfloat16)
-        vu4 = (((vb0 >> 4) & 1) | (((vb1 >> 4) & 1) << 1) | (((vb2 >> 4) & 1) << 2)).to(tl.bfloat16)
-        vu5 = (((vb0 >> 5) & 1) | (((vb1 >> 5) & 1) << 1) | (((vb2 >> 5) & 1) << 2)).to(tl.bfloat16)
-        vu6 = (((vb0 >> 6) & 1) | (((vb1 >> 6) & 1) << 1) | (((vb2 >> 6) & 1) << 2)).to(tl.bfloat16)
-        vu7 = (((vb0 >> 7) & 1) | (((vb1 >> 7) & 1) << 1) | (((vb2 >> 7) & 1) << 2)).to(tl.bfloat16)
-
-        l = l * alpha + tl.sum(p_f, axis=1)
-        off0 = off0 * alpha + tl.sum(p_f * vm0[None, :], axis=1)
-        off1 = off1 * alpha + tl.sum(p_f * vm1[None, :], axis=1)
-        acc0 = acc0 * alpha[:, None] + tl.dot(p_s0, vu0).to(tl.float32)
-        acc1 = acc1 * alpha[:, None] + tl.dot(p_s0, vu1).to(tl.float32)
-        acc2 = acc2 * alpha[:, None] + tl.dot(p_s0, vu2).to(tl.float32)
-        acc3 = acc3 * alpha[:, None] + tl.dot(p_s0, vu3).to(tl.float32)
-        acc4 = acc4 * alpha[:, None] + tl.dot(p_s1, vu4).to(tl.float32)
-        acc5 = acc5 * alpha[:, None] + tl.dot(p_s1, vu5).to(tl.float32)
-        acc6 = acc6 * alpha[:, None] + tl.dot(p_s1, vu6).to(tl.float32)
-        acc7 = acc7 * alpha[:, None] + tl.dot(p_s1, vu7).to(tl.float32)
+        l = l * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_bf16).to(tl.float32)
         m = m_new
 
-    denom = tl.maximum(l[:, None], 1e-20)
-    ob = Out_rot + offs_m[:, None] * o_s_l + q_h * o_s_h
-    tl.store(ob + (0 * 16 + offs_j[None, :]) * o_s_d, ((acc0 + off0[:, None]) / denom).to(tl.bfloat16), mask=m_mask[:, None])
-    tl.store(ob + (1 * 16 + offs_j[None, :]) * o_s_d, ((acc1 + off0[:, None]) / denom).to(tl.bfloat16), mask=m_mask[:, None])
-    tl.store(ob + (2 * 16 + offs_j[None, :]) * o_s_d, ((acc2 + off0[:, None]) / denom).to(tl.bfloat16), mask=m_mask[:, None])
-    tl.store(ob + (3 * 16 + offs_j[None, :]) * o_s_d, ((acc3 + off0[:, None]) / denom).to(tl.bfloat16), mask=m_mask[:, None])
-    tl.store(ob + (4 * 16 + offs_j[None, :]) * o_s_d, ((acc4 + off1[:, None]) / denom).to(tl.bfloat16), mask=m_mask[:, None])
-    tl.store(ob + (5 * 16 + offs_j[None, :]) * o_s_d, ((acc5 + off1[:, None]) / denom).to(tl.bfloat16), mask=m_mask[:, None])
-    tl.store(ob + (6 * 16 + offs_j[None, :]) * o_s_d, ((acc6 + off1[:, None]) / denom).to(tl.bfloat16), mask=m_mask[:, None])
-    tl.store(ob + (7 * 16 + offs_j[None, :]) * o_s_d, ((acc7 + off1[:, None]) / denom).to(tl.bfloat16), mask=m_mask[:, None])
+    out = (acc / tl.maximum(l[:, None], 1e-20)).to(tl.bfloat16)
+    o_ptrs = Out_rot + offs_m[:, None] * o_s_l + q_h * o_s_h + offs_d[None, :] * o_s_d
+    tl.store(o_ptrs, out, mask=m_mask[:, None])
 
 
 def flash_kv_write_decode_tq3_dyn(
@@ -1802,7 +1672,7 @@ def flash_kv_attend_tq3(
             q, k_q, k_s, k_m, v_q, v_s, v_m, pos_buf=pos_buf, scale=scale, num_splits=num_splits
         )
 
-    block_m = 16
+    block_m = 32
     block_n = 64
     q_rot = had128(q).contiguous()
     out_rot = torch.empty_like(q_rot)
@@ -1830,6 +1700,6 @@ def flash_kv_attend_tq3(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         num_warps=4,
-        num_stages=1,
+        num_stages=2,
     )
     return had128(out_rot)

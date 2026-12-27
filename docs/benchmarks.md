@@ -506,3 +506,26 @@ Se fusionaron ambas ramas ganadoras en `main` (conservando `origin/exp/shadow-qu
 | **`131K` denso (`tq3`)** | **`N=0, head=GPU`** (`dense131k`) | **`7.148 / 7.371 GB`** | **`1,693.7`** | **`39.07`** (`7.0×` vs `5.58`) | **`15.75`** (`63.5 ms/tok`) | **`+50.6%`** vs `int4` (`10.46`) / **`+47.1%`** vs `shadow` (`10.71`) |
 | **`256K` denso (`tq3`)** | **`N=4, head=GPU`** (`REG-003` fix) | **`7.264 / 7.502 GB`** | **`2,182.1`** | **`27.38`** (`9.6×` vs `2.86`) | **`9.69`** (`103.2 ms/tok`) | **`+59.4%`** vs `int4` (`6.08`) / **`+90%`** vs `fp8` (`5.10`) / **`17.6×`** vs M2 (`0.55`) |
 | **`256K` denso (`tq3`)** | `N=0, head_chunk=32K` (`dense256k`) | **`7.005 / 7.325 GB`** | `2,738.8` | **`27.11`** (`9.5×` vs `2.86`) | **`8.60`** (`116.3 ms/tok`) | Margen VRAM extra (`−0.26 GB`) |
+
+---
+
+## 20. Microbenchmark de atención `131K` y upgrade **1-dot Tensor Core `tq3` (`K=128`)**
+
+### A. Diagnóstico real de 1 capa global @ `131,072` tokens (`num_splits=64`)
+
+| Formato / Kernel | `ms/capa` | `13×` (`ms/tok`) | `MB/capa` | Ancho de banda efectivo |
+|---|---:|---:|---:|---:|
+| `fp8` Triton | **`0.330 ms`** | **`4.29 ms`** | `68.2 MB` | **`206.4 GB/s`** |
+| `int4` Triton | `0.649 ms` | `8.44 ms` | `41.9 MB` | `64.6 GB/s` |
+| `tq3` Triton (anterior: `8× tl.dot K=16`) | `1.364 ms` | `17.73 ms` | `29.4 MB` | `21.5 GB/s` (`8.4%` GDDR6!) |
+| `tq3` CUDA C++ escalar v1 (`16` warps, SRAM) | `4.277 ms` | `55.60 ms` | `29.4 MB` | `6.9 GB/s` (descartado; `2×` más preciso que Triton: `0.00234` vs `0.00485`) |
+| `tq3` CUDA C++ escalar v2 (`8` warps, GQA×8) | `3.888 ms` | `50.54 ms` | `29.4 MB` | `7.6 GB/s` (descartado; `expf`/`__shfl_xor_sync` serial por token) |
+| **`tq3` Triton 1-dot (`1× tl.dot K=128`)** | **`0.673 ms`** | **`8.75 ms`** | **`29.4 MB`** | **`43.6 GB/s` (`2.03×` vs anterior!)** |
+
+### B. Impacto end-to-end en GPU (`main` sin commitear aún, `49/49 PASSED` en `13.85s`)
+
+| Escenario | Antes (`8-dot K=16`) | **Ahora (`1-dot K=128`)** | VRAM (`alloc / res.`) | RSS | Calidad / Mejora |
+|---|---|---:|---:|---:|---|
+| **`16K` calidad real (`dense_tq3`)** | `14.53` dec / `295.0` pre | **`17.37` dec / `310.9` pre** | `6.846 / 7.061 GB` | `1,802.7 MiB` | **`4/4` agujas, `5/5` partidas, `TOTAL: 1035`** (supera `fp8` `17.18 tok/s`!) |
+| **`131K` denso (`N=0, head=GPU`)** | `15.75` dec / `39.07` pre | **`17.84` dec / `91.39` pre** | **`7.148 / 7.371 GB`** | `1,690.4 MiB` | **`+13.3%` decode (`+70.5%` vs `int4` `10.46`)**, **`2.34×` prefill (`16.4×` vs `5.58`!)** |
+| **`256K` denso (`N=4, head=GPU`)** | `9.69` dec / `27.38` pre | **`11.20` dec / `77.15` pre** | **`7.264 / 7.502 GB`** | `2,180.5 MiB` | **`+15.6%` decode (`+84.2%` vs `int4` `6.08`, `20.4×` vs M2!)**, **`2.82×` prefill (`27.0×` vs `2.86`!)** |
