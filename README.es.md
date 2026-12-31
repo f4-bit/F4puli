@@ -11,7 +11,7 @@ Laboratorio de investigación open source y runner CUDA optimizado para **`Loyal
 - **Mejor calidad y velocidad en `131K` denso (`tq3` Hadamard-128 3-bit, `N=0, head=GPU`):** **`17.79–17.84 tok/s`** decode, **`105.6 tok/s`** prefill, **`7.148 / 7.371 GB`** VRAM, **`1,647 MiB`** RSS — **`4/4` agujas, `5/5` partidas, `TOTAL: 1035` exacto** en evaluación real a `16K`.
 - **`256K` denso en 8 GB (`tq3`, `N=4, head=GPU`):** **`11.21 tok/s`** decode, **`77.5 tok/s`** prefill (`20.4×` vs M2 `0.55`), **`7.264 / 7.502 GB`** VRAM.
 - **Contexto nativo `1M` (`1,048,576` tokens, `shadow_int4` + C/OpenMP gather):** **`14.94 tok/s`** decode, **`144.5 tok/s`** encode, **`6.942 / 7.160 GB`** VRAM, **`5.65 GB`** RSS.
-- **Calidad y pruebas verificadas:** **`56/56`** tests GPU pasando con `pytest`.
+- **Calidad y pruebas verificadas:** **`57/57`** tests GPU pasando con `pytest`.
 
 ## Hardware objetivo y restricciones reales
 
@@ -60,6 +60,9 @@ python run.py --benchmark-context 1048544 --benchmark-decode 32 --offload-layers
 
 # 6. Servidor HTTP/SSE compatible con OpenAI (perfiles: fast, long64k, dense131k, dense256k, long256k, long512k, long1m)
 python serve.py --profile dense131k --port 8000
+
+# 7. Backend opcional ExLlamaV3 para Ora 1.9bpw (perfiles: ora16k, ora64k, ora131k; Apache 2.0)
+python serve.py --backend exl3 --profile ora131k --port 8000
 ```
 
 ## Arquitectura y estructura del repositorio
@@ -78,10 +81,11 @@ python serve.py --profile dense131k --port 8000
   - `prefix_cache.py`: `PrefixSession` multi-turno con LCP rollback y `PROFILE_PRESETS`.
   - `speculative.py`: `PromptLookupDrafter` n-gram *lossless* y bucle de verificación con CUDA Graphs.
   - `fast_ops.py`: Wrappers de operaciones lineales/atención que conectan pesos empaquetados y kernels propios.
+  - `exl3_backend.py`: `ExLlamaV3Session` opcional con import *lazy* (`ora16k`/`ora64k`/`ora131k`) para servir `Ora 1.9bpw` (EXL3) vía `serve.py --backend exl3`.
   - `server.py`: Manejador HTTP/SSE con validación de entrada, OpenAI Tool Calling (`tools`, `tool_choice`, `tool_calls`, `response_format`) y lock de serialización GPU.
   - `tools.py`: Parser puro en stdlib para Tool Calling de OpenAI (`<atem:function_calls>`), llamadas paralelas, coerción por esquema JSON y normalización para `chat_template.jinja`.
 - `docs/`: [audit.md](docs/audit.md), [benchmarks.md](docs/benchmarks.md), [optimization_techniques.md](docs/optimization_techniques.md).
-- `tests/test_f4puli.py`: Suite de pruebas unitarias, paridad, CUDA Graphs, tool calling y servidor (`56/56 PASSED`).
+- `tests/test_f4puli.py`: Suite de pruebas unitarias, paridad, CUDA Graphs, tool calling y servidor (`57/57 PASSED`).
 - `pyproject.toml` y `.gitattributes`: Metadatos de empaquetado, configuración de `pytest`/`ruff` y normalización LF.
 
 ## Hoja de ruta

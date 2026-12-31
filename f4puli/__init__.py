@@ -6,6 +6,7 @@ Based on Loyal Puli 1.5 by Loyal (https://loyal.ai/).
 __all__ = [
     "cuda_graph",
     "cuda_kernels",
+    "exl3_backend",
     "fast_ops",
     "flash_kv",
     "kv_cache",

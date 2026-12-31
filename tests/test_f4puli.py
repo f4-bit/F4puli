@@ -1559,3 +1559,20 @@ def test_openai_server_tool_calling_json_and_sse():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_exl3_profiles_and_validation():
+    from f4puli.exl3_backend import EXL3_PROFILES, align_exl3_context, validate_exl3_kv_bits
+
+    assert set(EXL3_PROFILES.keys()) == {"ora16k", "ora64k", "ora131k"}
+    assert EXL3_PROFILES["ora131k"].max_context == 131072
+    assert EXL3_PROFILES["ora131k"].kv_bits == 2
+    assert align_exl3_context(1) == 256
+    assert align_exl3_context(18000) == 18176
+    assert align_exl3_context(131072) == 131072
+    with pytest.raises(ValueError):
+        align_exl3_context(0)
+    assert validate_exl3_kv_bits(2) == 2
+    assert validate_exl3_kv_bits(4) == 4
+    with pytest.raises(ValueError):
+        validate_exl3_kv_bits(7)
